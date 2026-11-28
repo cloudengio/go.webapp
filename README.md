@@ -155,6 +155,14 @@ OpenLink opens link, which must be an http or https URL, in the user's
 default browser. It returns once the browser has been asked to open it,
 without waiting for the browser.
 
+### Func OpenLinkWithSchemes
+```go
+func OpenLinkWithSchemes(link string, schemes ...string) error
+```
+OpenLinkWithSchemes is like OpenLink but accepts a link with any of the
+given schemes, eg. vnc, which the system opens with its handler for that
+scheme rather than with the browser.
+
 ### Func ParseCertsPEM
 ```go
 func ParseCertsPEM(pemData []byte) ([]*x509.Certificate, error)

@@ -9,13 +9,22 @@ import (
 	"net/url"
 	"os/exec"
 	"runtime"
+	"slices"
+	"strings"
 )
 
 // OpenLink opens link, which must be an http or https URL, in the user's
 // default browser. It returns once the browser has been asked to open it,
 // without waiting for the browser.
 func OpenLink(link string) error {
-	cmd, err := openLinkCommand(runtime.GOOS, link)
+	return OpenLinkWithSchemes(link, "http", "https")
+}
+
+// OpenLinkWithSchemes is like OpenLink but accepts a link with any of the
+// given schemes, eg. vnc, which the system opens with its handler for that
+// scheme rather than with the browser.
+func OpenLinkWithSchemes(link string, schemes ...string) error {
+	cmd, err := openLinkCommand(runtime.GOOS, link, schemes)
 	if err != nil {
 		return err
 	}
@@ -27,16 +36,16 @@ func OpenLink(link string) error {
 	return nil
 }
 
-// openLinkCommand returns the command that opens link on goos. Only http and
-// https URLs are accepted, since each of these commands also opens files and
-// applications.
-func openLinkCommand(goos, link string) (*exec.Cmd, error) {
+// openLinkCommand returns the command that opens link on goos. Only links
+// with one of the given schemes are accepted, since each of these commands
+// also opens files and applications.
+func openLinkCommand(goos, link string, schemes []string) (*exec.Cmd, error) {
 	u, err := url.Parse(link)
 	if err != nil {
 		return nil, fmt.Errorf("invalid link %q: %w", link, err)
 	}
-	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("invalid link %q: only http and https URLs can be opened", link)
+	if !slices.Contains(schemes, u.Scheme) || u.Host == "" {
+		return nil, fmt.Errorf("invalid link %q: only %v URLs can be opened", link, strings.Join(schemes, ", "))
 	}
 	switch goos {
 	case "darwin":
