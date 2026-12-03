@@ -46,6 +46,17 @@ func TestVerifyGoGet_Local(t *testing.T) {
 
 	importPath := strings.TrimPrefix(tlsServer.URL, "https://") + "/mod"
 
+	t.Run("Success", func(t *testing.T) {
+		spec := goget.Spec{
+			ImportPath: importPath,
+			Content:    "example.com/mod git https://github.com/example/mod",
+		}
+		ggt := testwebapp.NewGoGetTest(spec)
+		if err := ggt.Run(t.Context(), tlsClient); err != nil {
+			t.Errorf("expected success, got %v", err)
+		}
+	})
+
 	t.Run("Error_NotFound", func(t *testing.T) {
 		spec := goget.Spec{
 			ImportPath: strings.TrimPrefix(tlsServer.URL, "https://") + "/missing",

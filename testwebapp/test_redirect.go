@@ -9,10 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-
-	"cloudeng.io/logging/ctxlog"
-	"cloudeng.io/sync/errgroup"
-	"gopkg.in/yaml.v3"
 )
 
 var (
@@ -31,11 +27,7 @@ type RedirectSpec struct {
 
 // String implements fmt.Stringer, returning the YAML representation of the spec.
 func (s RedirectSpec) String() string {
-	out, err := yaml.Marshal(s)
-	if err != nil {
-		return err.Error()
-	}
-	return string(out)
+	return marshalYAMLString(s)
 }
 
 // RedirectTest can be used to validate redirects for a set of URLs.
@@ -50,21 +42,10 @@ func NewRedirectTest(redirects ...RedirectSpec) *RedirectTest {
 }
 
 func (r RedirectTest) Run(ctx context.Context, client *http.Client) error {
-	ctxlog.Info(ctx, "redirect: starting", "num_specs", len(r.specs))
 	client = ClientNoRedirect(client)
-	var g errgroup.T
-	for _, spec := range r.specs {
-		g.Go(func() error {
-			err := r.verify(ctx, spec, client)
-			if err != nil {
-				ctxlog.Error(ctx, "redirect", "spec", spec, "success", false, "error", err)
-				return fmt.Errorf("%v: %w", spec, err)
-			}
-			ctxlog.Info(ctx, "redirect", "spec", spec, "success", true)
-			return nil
-		})
-	}
-	return g.Wait()
+	return runSpecs(ctx, "redirect", r.specs, func(ctx context.Context, spec RedirectSpec) error {
+		return r.verify(ctx, spec, client)
+	})
 }
 
 func (r RedirectTest) verify(ctx context.Context, spec RedirectSpec, client *http.Client) error {
@@ -84,14 +65,6 @@ func (r RedirectTest) verify(ctx context.Context, spec RedirectSpec, client *htt
 		return fmt.Errorf("location: %v, want: %v: %w", resp.Header.Get("Location"), spec.Target, ErrRedirectTargetMismatch)
 	}
 	return nil
-}
-
-func newClient(client *http.Client) *http.Client {
-	if client == nil {
-		client = http.DefaultClient
-	}
-	cpy := *client
-	return &cpy
 }
 
 // ClientNoRedirect returns a copy of the given client that does not follow redirects.

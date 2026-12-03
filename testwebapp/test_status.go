@@ -10,10 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-
-	"cloudeng.io/logging/ctxlog"
-	"cloudeng.io/sync/errgroup"
-	"gopkg.in/yaml.v3"
 )
 
 var (
@@ -30,11 +26,7 @@ type CheckStatusSpec struct {
 
 // String implements fmt.Stringer, returning the YAML representation of the spec.
 func (s CheckStatusSpec) String() string {
-	out, err := yaml.Marshal(s)
-	if err != nil {
-		return err.Error()
-	}
-	return string(out)
+	return marshalYAMLString(s)
 }
 
 // CheckStatus validates that a set of URLs return a given status code after
@@ -49,20 +41,9 @@ func NewCheckStatus(specs ...CheckStatusSpec) *CheckStatus {
 }
 
 func (c *CheckStatus) Run(ctx context.Context, client *http.Client) error {
-	ctxlog.Info(ctx, "check-status: starting", "num_specs", len(c.specs))
-	var g errgroup.T
-	for _, spec := range c.specs {
-		g.Go(func() error {
-			err := c.verify(ctx, spec, client)
-			if err != nil {
-				ctxlog.Error(ctx, "check-status", "spec", spec, "success", false, "error", err)
-				return fmt.Errorf("%v: %w", spec, err)
-			}
-			ctxlog.Info(ctx, "check-status", "spec", spec, "success", true)
-			return nil
-		})
-	}
-	return g.Wait()
+	return runSpecs(ctx, "check-status", c.specs, func(ctx context.Context, spec CheckStatusSpec) error {
+		return c.verify(ctx, spec, client)
+	})
 }
 
 func (c *CheckStatus) verify(ctx context.Context, spec CheckStatusSpec, client *http.Client) error {

@@ -127,6 +127,18 @@ func HealthzHandler() http.Handler
 ```
 HealthzHandler returns a handler that returns "ok" and a 200 status code.
 
+### Func LoadOrCreateSelfSignedCert
+```go
+func LoadOrCreateSelfSignedCert(cacheFile string, opts ...SelfSignedOption) (tls.Certificate, error)
+```
+LoadOrCreateSelfSignedCert returns a self-signed TLS certificate using the
+configured key algorithm (defaulting to ECDSA P-256) or caller-supplied
+private key. When cacheFile is non-empty and already contains a valid
+combined PEM certificate and private key matching the requested hosts,
+key algorithm, and remaining lifetime, that certificate is reused without
+regenerating. Otherwise a new certificate is generated and, when cacheFile
+is non-empty, written atomically with mode 0600.
+
 ### Func LogNonStrictClients
 ```go
 func LogNonStrictClients(ctx context.Context, cfg *tls.Config)
@@ -359,6 +371,13 @@ func TLSConfigUsingCertStore(ctx context.Context, store file.ReadFileFS, cacheOp
 TLSConfigUsingCertStore returns a tls.Config configured with the
 certificate obtained from the specified certificate store accessed via a
 CertServingCache created with the supplied options.
+
+### Func TLSConfigUsingSelfSignedCert
+```go
+func TLSConfigUsingSelfSignedCert(cacheFile string, opts ...SelfSignedOption) (*tls.Config, error)
+```
+TLSConfigUsingSelfSignedCert returns a *tls.Config using
+LoadOrCreateSelfSignedCert and applies any configured TLSPolicy.
 
 ### Func VerifyCertChain
 ```go
@@ -735,6 +754,136 @@ func LiteralRedirectTarget(to string, code int) RedirectTarget
 ```
 LiteralRedirectTarget returns a RedirectTarget that always redirects to the
 specified URL with the specified status code.
+
+
+
+
+### Type SelfSignedKeyAlgorithm
+```go
+type SelfSignedKeyAlgorithm string
+```
+SelfSignedKeyAlgorithm selects the certificate key and signature algorithm
+used for generated self-signed certificates. It is configured independently
+of TLSPolicy, which governs TLS versions and key exchange groups rather
+than certificate signature algorithms. The zero value defaults to
+SelfSignedKeyECDSAP256.
+
+### Constants
+### SelfSignedKeyECDSAP256, SelfSignedKeyECDSAP384, SelfSignedKeyEd25519, SelfSignedKeyRSA2048, SelfSignedKeyRSA4096, SelfSignedKeyMLDSA44, SelfSignedKeyMLDSA65, SelfSignedKeyMLDSA87
+```go
+const (
+	// SelfSignedKeyECDSAP256 selects ECDSA over P-256 (SHA-256).
+	SelfSignedKeyECDSAP256 SelfSignedKeyAlgorithm = "ecdsa-p256"
+	// SelfSignedKeyECDSAP384 selects ECDSA over P-384 (SHA-384).
+	SelfSignedKeyECDSAP384 SelfSignedKeyAlgorithm = "ecdsa-p384"
+	// SelfSignedKeyEd25519 selects Ed25519.
+	SelfSignedKeyEd25519 SelfSignedKeyAlgorithm = "ed25519"
+	// SelfSignedKeyRSA2048 selects 2048-bit RSA (SHA-256).
+	SelfSignedKeyRSA2048 SelfSignedKeyAlgorithm = "rsa-2048"
+	// SelfSignedKeyRSA4096 selects 4096-bit RSA (SHA-256).
+	SelfSignedKeyRSA4096 SelfSignedKeyAlgorithm = "rsa-4096"
+	// SelfSignedKeyMLDSA44 selects post-quantum ML-DSA-44.
+	SelfSignedKeyMLDSA44 SelfSignedKeyAlgorithm = "mldsa44"
+	// SelfSignedKeyMLDSA65 selects post-quantum ML-DSA-65.
+	SelfSignedKeyMLDSA65 SelfSignedKeyAlgorithm = "mldsa65"
+	// SelfSignedKeyMLDSA87 selects post-quantum ML-DSA-87.
+	SelfSignedKeyMLDSA87 SelfSignedKeyAlgorithm = "mldsa87"
+)
+```
+
+
+
+### Methods
+
+```go
+func (a *SelfSignedKeyAlgorithm) Set(v string) error
+```
+Set implements flag.Value.
+
+
+```go
+func (a SelfSignedKeyAlgorithm) String() string
+```
+String implements flag.Value.
+
+
+```go
+func (a *SelfSignedKeyAlgorithm) UnmarshalYAML(node *yaml.Node) error
+```
+UnmarshalYAML implements yaml.Unmarshaler.
+
+
+```go
+func (a SelfSignedKeyAlgorithm) Validate() error
+```
+Validate returns an error if a is not empty or a supported key algorithm.
+
+
+
+
+### Type SelfSignedOption
+```go
+type SelfSignedOption func(*selfSignedOptions)
+```
+SelfSignedOption configures LoadOrCreateSelfSignedCert and
+TLSConfigUsingSelfSignedCert.
+
+### Functions
+
+```go
+func WithSelfSignedHosts(hosts ...string) SelfSignedOption
+```
+WithSelfSignedHosts adds extra DNS host names, IP addresses, or host:port
+entries to the certificate's SANs. localhost, 127.0.0.1, and ::1 are always
+included; unspecified IPs (0.0.0.0, ::) are ignored.
+
+
+```go
+func WithSelfSignedKeyAlgorithm(alg SelfSignedKeyAlgorithm) SelfSignedOption
+```
+WithSelfSignedKeyAlgorithm selects the key and signature algorithm
+used when generating a new self-signed certificate (defaults to
+SelfSignedKeyECDSAP256). When caching is enabled, a cached certificate using
+a different algorithm is regenerated.
+
+
+```go
+func WithSelfSignedNowFunc(fn func() time.Time) SelfSignedOption
+```
+WithSelfSignedNowFunc overrides the clock used for certificate generation
+and cache validity checks.
+
+
+```go
+func WithSelfSignedOrganizations(orgs ...string) SelfSignedOption
+```
+WithSelfSignedOrganizations sets the Subject Organization values for newly
+generated certificates (defaults to "cloudeng llc").
+
+
+```go
+func WithSelfSignedPrivateKey(key crypto.Signer) SelfSignedOption
+```
+WithSelfSignedPrivateKey specifies a caller-supplied private key to use
+when generating a new self-signed certificate (e.g. an RSA, ECDSA, Ed25519,
+or ML-DSA crypto.Signer). It overrides WithSelfSignedKeyAlgorithm.
+
+
+```go
+func WithSelfSignedTLSPolicy(policy TLSPolicy) SelfSignedOption
+```
+WithSelfSignedTLSPolicy sets the TLSPolicy applied by
+TLSConfigUsingSelfSignedCert. TLSPolicy controls TLS versions and key
+exchange groups, not the certificate's key algorithm.
+
+
+```go
+func WithSelfSignedValidity(validFor, minRemaining time.Duration) SelfSignedOption
+```
+WithSelfSignedValidity sets the certificate lifetime for newly generated
+certificates and the minimum remaining validity required to reuse a cached
+certificate. Non-positive validFor values retain the 7-day default; negative
+minRemaining values retain the 24-hour default.
 
 
 

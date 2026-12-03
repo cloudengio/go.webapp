@@ -12,9 +12,7 @@ import (
 	"time"
 
 	"cloudeng.io/logging/ctxlog"
-	"cloudeng.io/sync/errgroup"
 	"cloudeng.io/webapi/operations"
-	"gopkg.in/yaml.v3"
 )
 
 // WebhookRoundTripSpec defines a single webhook round-trip test: a signed
@@ -28,11 +26,7 @@ type WebhookRoundTripSpec struct {
 
 // String implements fmt.Stringer, returning the YAML representation of the spec.
 func (s WebhookRoundTripSpec) String() string {
-	out, err := yaml.Marshal(s)
-	if err != nil {
-		return err.Error()
-	}
-	return string(out)
+	return marshalYAMLString(s)
 }
 
 // WebhookRoundTripTest validates webhook relay round-trips for a set of specs.
@@ -49,20 +43,10 @@ func NewWebhookRoundTripTest(signers map[string]operations.Signer, specs ...Webh
 }
 
 func (w *WebhookRoundTripTest) Run(ctx context.Context, client *http.Client) error {
-	ctxlog.Info(ctx, "webhook-roundtrip: starting", "num_specs", len(w.specs))
-	var g errgroup.T
-	for _, spec := range w.specs {
-		g.Go(func() error {
-			err := w.runOne(ctx, spec, client)
-			if err != nil {
-				ctxlog.Error(ctx, "webhook-roundtrip", "spec", spec, "success", false, "error", err)
-				return fmt.Errorf("%v: %w", spec, err)
-			}
-			ctxlog.Info(ctx, "webhook-roundtrip", "spec", spec, "success", true)
-			return nil
-		})
-	}
-	return g.Wait()
+	client = newClient(client)
+	return runSpecs(ctx, "webhook-roundtrip", w.specs, func(ctx context.Context, spec WebhookRoundTripSpec) error {
+		return w.runOne(ctx, spec, client)
+	})
 }
 
 type webhookTestPayload struct {
@@ -101,7 +85,7 @@ func (w *WebhookRoundTripTest) deliver(ctx context.Context, spec WebhookRoundTri
 // the timer, so a short queue returns quickly. It returns when no payload
 // arrives within timeout or ctx is cancelled.
 func DrainRelayURL[T any](ctx context.Context, client *http.Client, relayURL string, timeout time.Duration) ([]T, error) {
-	ep := operations.NewEndpoint[T](operations.WithHTTPClient(client))
+	ep := operations.NewEndpoint[T](operations.WithHTTPClient(newClient(client)))
 	var results []T
 	for {
 		if ctx.Err() != nil {

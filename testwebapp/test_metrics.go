@@ -11,7 +11,6 @@ import (
 
 	"cloudeng.io/logging/ctxlog"
 	"cloudeng.io/sync/errgroup"
-	"gopkg.in/yaml.v3"
 )
 
 // MetricsTest can be used to validate /metrics endpoints.
@@ -27,11 +26,7 @@ type MetricsSpec struct {
 
 // String implements fmt.Stringer, returning the YAML representation of the spec.
 func (s MetricsSpec) String() string {
-	out, err := yaml.Marshal(s)
-	if err != nil {
-		return err.Error()
-	}
-	return string(out)
+	return marshalYAMLString(s)
 }
 
 type MetricsReporter func(ctx context.Context, client *http.Client, url string, expectedMetrics []string) (found, missing []string, err error)

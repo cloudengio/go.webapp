@@ -53,12 +53,8 @@ func (g GoGetTest) verify(ctx context.Context, expected goget.Spec, client *http
 	u := "https://" + expected.ImportPath + "?go-get=1"
 	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
-		return ErrGoGetUnexpectedError
+		return fmt.Errorf("creating request: %w: %w", err, ErrGoGetUnexpectedError)
 	}
-	return verify(req, client, expected)
-}
-
-func verify(req *http.Request, client *http.Client, expected goget.Spec) error {
 	resp, err := client.Do(req) //nolint:gosec // G704 is too restrictive here
 	if err != nil {
 		return fmt.Errorf("error: %v: %w", err, ErrGoGetUnexpectedError)
@@ -68,7 +64,7 @@ func verify(req *http.Request, client *http.Client, expected goget.Spec) error {
 		if resp.StatusCode == http.StatusNotFound {
 			return ErrGoGetPathNotFound
 		}
-		return ErrGoGetUnexpectedError
+		return fmt.Errorf("unexpected status code %d: %w", resp.StatusCode, ErrGoGetUnexpectedError)
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
