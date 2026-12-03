@@ -17,7 +17,8 @@ import (
 	"cloudeng.io/cmdutil/keys"
 	"cloudeng.io/webapp/cookies"
 	"cloudeng.io/webapp/webauth/jwtutil"
-	"github.com/lestrrat-go/jwx/v3/jwa"
+	"github.com/lestrrat-go/jwx/v4/jwa"
+	"github.com/lestrrat-go/jwx/v4/jwt"
 	"gopkg.in/yaml.v3"
 )
 
@@ -145,8 +146,8 @@ jwt_audience:
 	issuer, _ := parsed.Issuer()
 	audience, _ := parsed.Audience()
 	subject, _ := parsed.Subject()
-	var role string
-	if err := parsed.Get("role", &role); err != nil {
+	role, err := jwt.Get[string](parsed, "role")
+	if err != nil {
 		fmt.Println(err)
 		return
 	}
@@ -296,8 +297,8 @@ jwt_audience:
 		return
 	}
 	subject, _ := token.Subject()
-	var role string
-	if err := token.Get("role", &role); err != nil {
+	role, err := jwt.Get[string](token, "role")
+	if err != nil {
 		fmt.Println(err)
 		return
 	}

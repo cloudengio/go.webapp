@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"cloudeng.io/webapp/webauth/jwtutil"
-	"github.com/lestrrat-go/jwx/v3/jwk"
+	"github.com/lestrrat-go/jwx/v4/jwk"
 )
 
 func newEd25519SignerValidator(t *testing.T, keyID string) (jwtutil.Signer, jwtutil.Validator) {
@@ -79,8 +79,7 @@ func TestEmailVerification(t *testing.T) {
 	}
 
 	// Test 2: Validation Success
-	var extractedEmail string
-	err = jwtutil.ValidateVerificationToken(ctx, validator, tokenStr, "email-verification", issuer, audience, "email", &extractedEmail)
+	extractedEmail, err := jwtutil.ValidateVerificationToken[string](ctx, validator, tokenStr, "email-verification", issuer, audience, "email")
 	if err != nil {
 		t.Fatalf("ValidateVerificationToken failed: %v", err)
 	}
@@ -90,16 +89,12 @@ func TestEmailVerification(t *testing.T) {
 	}
 
 	// Test 3: Validation Failure - Wrong Audience
-	var extractedEmail2 string
-	err = jwtutil.ValidateVerificationToken(ctx, validator, tokenStr, "email-verification", issuer, "wrong-audience", "email", &extractedEmail2)
-	if err == nil {
+	if _, err := jwtutil.ValidateVerificationToken[string](ctx, validator, tokenStr, "email-verification", issuer, "wrong-audience", "email"); err == nil {
 		t.Fatal("expected validation failure due to wrong audience")
 	}
 
 	// Test 4: Validation Failure - Wrong Issuer
-	var extractedEmail3 string
-	err = jwtutil.ValidateVerificationToken(ctx, validator, tokenStr, "email-verification", "wrong-issuer", audience, "email", &extractedEmail3)
-	if err == nil {
+	if _, err := jwtutil.ValidateVerificationToken[string](ctx, validator, tokenStr, "email-verification", "wrong-issuer", audience, "email"); err == nil {
 		t.Fatal("expected validation failure due to wrong issuer")
 	}
 }
@@ -118,10 +113,9 @@ func TestEmailVerificationExpiration(t *testing.T) {
 		t.Fatalf("CreateVerificationToken failed: %v", err)
 	}
 
-	var expectedEmail string
-	err = jwtutil.ValidateVerificationToken(ctx, validator, string(tokenBytes), "email-verification", issuer, audience, "email", &expectedEmail)
-	if err == nil {
+	if _, err := jwtutil.ValidateVerificationToken[string](ctx, validator, string(tokenBytes), "email-verification", issuer, audience, "email"); err == nil {
 		t.Fatal("expected validation failure due to expired token")
+	} else {
+		t.Logf("expected validation error: %v", err)
 	}
-	t.Logf("expected validation error: %v", err)
 }

@@ -11,8 +11,8 @@ import (
 	"sort"
 
 	"cloudeng.io/cmdutil/keys"
-	"github.com/lestrrat-go/jwx/v3/jwk"
-	"github.com/lestrrat-go/jwx/v3/jwt"
+	"github.com/lestrrat-go/jwx/v4/jwk"
+	"github.com/lestrrat-go/jwx/v4/jwt"
 )
 
 // KeySetForKeys returns a jwk.KeySet containing the public halves of the keys

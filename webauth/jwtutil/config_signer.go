@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"cloudeng.io/cmdutil/keys"
-	"github.com/lestrrat-go/jwx/v3/jwt"
+	"github.com/lestrrat-go/jwx/v4/jwt"
 )
 
 // SignerForKey returns a Signer for the key identified by spec, which is read

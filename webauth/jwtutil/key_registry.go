@@ -14,7 +14,7 @@ import (
 
 	"cloudeng.io/cmdutil/keys"
 	"cloudeng.io/cmdutil/registry"
-	"github.com/lestrrat-go/jwx/v3/jwk"
+	"github.com/lestrrat-go/jwx/v4/jwk"
 )
 
 var (

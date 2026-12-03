@@ -3,7 +3,7 @@
 // license that can be found in the LICENSE file.
 
 // Package jwtutil provides support for creating and verifying JSON
-// Web Tokens (JWTs) managed by the github.com/lestrrat-go/jwx/v3/jwk
+// Web Tokens (JWTs) managed by the github.com/lestrrat-go/jwx/v4/jwk
 // package. This package provides simplified wrappers around the
 // JWT signing and verification process to allow for more convenient
 // usage in web applications.
@@ -12,9 +12,9 @@ package jwtutil
 import (
 	"context"
 
-	"github.com/lestrrat-go/jwx/v3/jwa"
-	"github.com/lestrrat-go/jwx/v3/jwk"
-	"github.com/lestrrat-go/jwx/v3/jwt"
+	"github.com/lestrrat-go/jwx/v4/jwa"
+	"github.com/lestrrat-go/jwx/v4/jwk"
+	"github.com/lestrrat-go/jwx/v4/jwt"
 )
 
 // Signer is an interface for signing and verifying JWTs.
