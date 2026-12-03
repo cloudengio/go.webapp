@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -155,6 +156,30 @@ func TestReadAndParsePrivateKeyPEM(t *testing.T) {
 	}
 	if _, ok := signer.(*rsa.PrivateKey); !ok {
 		t.Errorf("expected rsa.PrivateKey, got %T", signer)
+	}
+
+	// Test with ML-DSA key
+	mldsaKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyBytes, err = x509.MarshalPKCS8PrivateKey(mldsaKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemFile = fs.Join(tmpdir, "mldsakey.pem")
+	pemBlock = &pem.Block{Type: "PRIVATE KEY", Bytes: keyBytes}
+	pemData = pem.EncodeToMemory(pemBlock)
+	if err := fs.WriteFileCtx(ctx, pemFile, pemData, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	signer, err = ReadAndParsePrivateKeyPEM(ctx, fs, pemFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := signer.(*mldsa.PrivateKey); !ok {
+		t.Errorf("expected mldsa.PrivateKey, got %T", signer)
 	}
 }
 

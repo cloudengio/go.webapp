@@ -25,6 +25,12 @@ func TestParseSignatureScheme(t *testing.T) {
 	if _, err := webapp.ParseSignatureScheme("not-a-real-scheme"); err == nil {
 		t.Error("expected an error for an unknown signature scheme name")
 	}
+
+	for _, name := range []string{"MLDSA44", "MLDSA65", "MLDSA87"} {
+		if _, err := webapp.ParseSignatureScheme(name); err != nil {
+			t.Errorf("ParseSignatureScheme(%q): %v", name, err)
+		}
+	}
 }
 
 func TestTLSSignatureSchemesString(t *testing.T) {
@@ -78,6 +84,12 @@ func TestParseCurveID(t *testing.T) {
 
 	if _, err := webapp.ParseCurveID("not-a-real-curve"); err == nil {
 		t.Error("expected an error for an unknown curve name")
+	}
+
+	for _, name := range []string{"X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024", "MLKEM1024"} {
+		if _, err := webapp.ParseCurveID(name); err != nil {
+			t.Errorf("ParseCurveID(%q): %v", name, err)
+		}
 	}
 }
 

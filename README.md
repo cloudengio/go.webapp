@@ -60,14 +60,18 @@ instances created by this package.
 
 ### PreferredCurves
 ```go
-PreferredCurves = []tls.CurveID{
+PreferredCurves = slices.Concat(StrictCurves, []tls.CurveID{
 	tls.X25519,
 	tls.CurveP256,
-}
+})
 
 ```
-PreferredCurves is the list of preferred elliptic curves for tls.Config
-instances created by this package.
+PreferredCurves is the set of key exchange groups/curves enabled for
+tls.Config instances created by this package unless TLSPolicyStrict is used.
+It consists of StrictCurves and, for compatibility with peers that support
+none of those, the classical 256-bit curves. Note that crypto/tls ignores
+the order of this list and uses its own preference order, which favors the
+ML-KEM groups.
 
 ### PreferredSignatureSchemes
 ```go
@@ -80,6 +84,22 @@ PreferredSignatureSchemes = []tls.SignatureScheme{
 ```
 PreferredSignatureSchemes is the list of preferred signature schemes
 generally used for obtainint TLS certificates.
+
+### StrictCurves
+```go
+StrictCurves = []tls.CurveID{
+	tls.X25519MLKEM768,
+	tls.SecP256r1MLKEM768,
+	tls.SecP384r1MLKEM1024,
+	tls.MLKEM1024,
+	tls.CurveP384,
+}
+
+```
+StrictCurves is the set of key exchange groups/curves allowed by
+TLSPolicyStrict. It consists of the post-quantum ML-KEM groups, both hybrid
+and pure, with P-384 as the only classical fallback. The classical 256-bit
+curves are excluded other than as a component of a hybrid group.
 
 
 
@@ -107,12 +127,26 @@ func HealthzHandler() http.Handler
 ```
 HealthzHandler returns a handler that returns "ok" and a 200 status code.
 
+### Func LogNonStrictClients
+```go
+func LogNonStrictClients(ctx context.Context, cfg *tls.Config)
+```
+LogNonStrictClients configures cfg to log a warning, using the logger in
+ctx, for every connection that cfg allows but that would be rejected if
+TLSPolicyStrict were used, that is, from a client that does not support
+TLS 1.3 or any of StrictCurves. Clients that cfg already rejects because of
+their TLS versions or key exchange groups are not logged. The check is based
+on what the client supports rather than what is negotiated. Any existing
+GetConfigForClient function is preserved and any tls.Config that it returns
+is used, in place of cfg, to determine which clients are allowed.
+
 ### Func NewHTTPClient
 ```go
 func NewHTTPClient(ctx context.Context, opts ...HTTPClientOption) (*http.Client, error)
 ```
 NewHTTPClient creates a new HTTP client configured according to the
-specified options.
+specified options. TLSPolicyTransitional is used unless WithTLSPolicy is
+specified.
 
 ### Func NewHTTPServer
 ```go
@@ -522,6 +556,12 @@ port.
 
 
 ```go
+func WithTLSPolicy(policy TLSPolicy) HTTPClientOption
+```
+WithTLSPolicy configures the HTTP client to use the specified TLS policy.
+
+
+```go
 func WithTracingTransport(to ...httptracing.TraceRoundtripOption) HTTPClientOption
 ```
 WithTracingTransport configures the HTTP client to use a tracing round
@@ -787,9 +827,9 @@ type SignatureAlgorithms []x509.SignatureAlgorithm
 SignatureAlgorithms is a list of x509 signature algorithm names, e.g.
 "SHA256-RSA" as returned by x509.SignatureAlgorithm.String(). When
 unmarshaled from YAML it accepts a list of such names, plus the special
-shortnames "rsa", "dsa", "ecdsa", "ed25519" and "rsa-pss" which each expand
-to every algorithm of that type, and converts them to the corresponding
-crypto/x509 constants.
+shortnames "rsa", "dsa", "ecdsa", "ed25519", "mldsa" and "rsa-pss" which
+each expand to every algorithm of that type, and converts them to the
+corresponding crypto/x509 constants.
 
 ### Methods
 
@@ -820,6 +860,8 @@ UnmarshalYAML implements yaml.Unmarshaler.
 type TLSCertConfig struct {
 	CertFile string `yaml:"cert_file,omitempty"`
 	KeyFile  string `yaml:"key_file,omitempty"`
+
+	TLSPolicy TLSPolicy `yaml:"tls_policy,omitempty"`
 }
 ```
 TLSCertConfig defines configuration for TLS certificates obtained from local
@@ -830,7 +872,7 @@ files.
 ```go
 func (tc TLSCertConfig) TLSConfig() (*tls.Config, error)
 ```
-TLSConfig returns a tls.Config.
+TLSConfig returns a tls.Config with TLSPolicy applied to it.
 
 
 
@@ -840,6 +882,8 @@ TLSConfig returns a tls.Config.
 type TLSCertFlags struct {
 	CertFile string `subcmd:"tls-cert,,tls certificate file"`
 	KeyFile  string `subcmd:"tls-key,,tls private key file"`
+
+	TLSPolicy TLSPolicy `subcmd:"tls-policy,transitional,'tls policy, one of transitional or strict, strict requires post-quantum or P-384 key exchange'"`
 }
 ```
 TLSCertFlags defines commonly used flags for obtaining TLS/SSL certificates.
@@ -884,6 +928,67 @@ curve/group names in c, as returned by tls.CurveID.String().
 func (c *TLSCurves) UnmarshalYAML(node *yaml.Node) error
 ```
 UnmarshalYAML implements yaml.Unmarshaler.
+
+
+
+
+### Type TLSPolicy
+```go
+type TLSPolicy string
+```
+TLSPolicy selects the TLS versions and key exchange groups to use.
+It allows for post-quantum key exchange to be required via configuration
+once all peers support it. All policies prefer post-quantum key exchange.
+The zero value is equivalent to TLSPolicyTransitional. TLSPolicy may be used
+as a command line flag or in YAML configuration.
+
+### Constants
+### TLSPolicyTransitional, TLSPolicyStrict
+```go
+const (
+	// TLSPolicyTransitional allows PreferredCurves, and hence classical key
+	// exchange with peers that do not support ML-KEM. Servers require TLS 1.3,
+	// clients will accept TLS 1.2.
+	TLSPolicyTransitional TLSPolicy = "transitional"
+	// TLSPolicyStrict requires TLS 1.3 and allows only StrictCurves.
+	TLSPolicyStrict TLSPolicy = "strict"
+)
+```
+
+
+
+### Methods
+
+```go
+func (p TLSPolicy) Apply(cfg *tls.Config) error
+```
+Apply sets the minimum TLS version and key exchange groups for use by a
+server. The config is not modified if an error is returned.
+
+
+```go
+func (p *TLSPolicy) Set(v string) error
+```
+Set implements flag.Value.
+
+
+```go
+func (p TLSPolicy) String() string
+```
+String implements flag.Value.
+
+
+```go
+func (p *TLSPolicy) UnmarshalYAML(node *yaml.Node) error
+```
+UnmarshalYAML implements yaml.Unmarshaler.
+
+
+```go
+func (p TLSPolicy) Validate() error
+```
+Validate returns an error if the policy is not a known one. An empty policy
+is valid.
 
 
 

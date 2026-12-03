@@ -8,6 +8,8 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
@@ -141,6 +143,10 @@ func ParsePrivateKeyDER(der []byte) (crypto.Signer, error) {
 		case *rsa.PrivateKey:
 			return key, nil
 		case *ecdsa.PrivateKey:
+			return key, nil
+		case ed25519.PrivateKey:
+			return key, nil
+		case *mldsa.PrivateKey:
 			return key, nil
 		default:
 			return nil, errors.New("unknown private key type in PKCS#8 wrapping")
