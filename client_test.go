@@ -13,6 +13,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"log"
 	"log/slog"
@@ -23,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -97,6 +99,7 @@ func TestNewHTTPClient(t *testing.T) {
 	t.Run("with-custom-ca", func(t *testing.T) { testNewHTTPClientWithCustomCA(ctx, t) })
 	t.Run("with-dns-resolver-addr", func(t *testing.T) { testNewHTTPClientWithDNSServer(ctx, t) })
 	t.Run("with-tracing", func(t *testing.T) { testNewHTTPClientWithTracing(ctx, t) })
+	t.Run("hello-ecdsa", func(t *testing.T) { testNewHTTPClientHelloECDSA(ctx, t) })
 	t.Run("key-exchange", func(t *testing.T) { testNewHTTPClientKeyExchange(ctx, t) })
 	t.Run("requires-tls13", func(t *testing.T) { testNewHTTPClientRequiresTLS13(ctx, t) })
 }
@@ -209,8 +212,8 @@ func testNewHTTPClientWithDNSServer(ctx context.Context, t *testing.T) {
 	}
 }
 
-// testNewHTTPClientRequiresTLS13 verifies that NewHTTPClient negotiates
-// TLS 1.3 and rejects servers that only support TLS 1.2 or older.
+// testNewHTTPClientRequiresTLS13 verifies that NewHTTPClient, with the strict
+// policy, negotiates TLS 1.3 and rejects servers that only support TLS 1.2 or older.
 func testNewHTTPClientRequiresTLS13(ctx context.Context, t *testing.T) {
 	rootCert, rootKey := newCert(t, "test-ca", true, nil, nil)
 	serverCert, serverKey := newCert(t, "localhost", false, rootCert, rootKey)
@@ -239,7 +242,8 @@ func testNewHTTPClientRequiresTLS13(ctx context.Context, t *testing.T) {
 	rootPool := x509.NewCertPool()
 	rootPool.AddCert(rootCert)
 
-	client, err := webapp.NewHTTPClient(ctx, webapp.WithCustomCAPool(rootPool))
+	client, err := webapp.NewHTTPClient(ctx, webapp.WithCustomCAPool(rootPool),
+		webapp.WithTLSPolicy(webapp.TLSPolicyStrict))
 	if err != nil {
 		t.Fatalf("NewHTTPClient failed: %v", err)
 	}
@@ -281,10 +285,64 @@ func testNewHTTPClientRequiresTLS13(ctx context.Context, t *testing.T) {
 	if !strings.Contains(err.Error(), "protocol version") {
 		t.Errorf("expected a protocol version error, got: %v", err)
 	}
+
+	// The default policy allows TLS 1.2.
+	client, err = webapp.NewHTTPClient(ctx, webapp.WithCustomCAPool(rootPool))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err = client.Get("https://localhost:" + tls12Port)
+	if err != nil {
+		t.Fatalf("transitional policy: %v", err)
+	}
+	resp.Body.Close()
+}
+
+// testNewHTTPClientHelloECDSA is a regression test to ensure that the
+// transitional policy offers TLS 1.2 ECDSA cipher suites since deployed servers
+// may use them to determine if a client supports ECDSA certificates.
+func testNewHTTPClientHelloECDSA(ctx context.Context, t *testing.T) {
+	for _, tc := range []struct {
+		policy webapp.TLSPolicy
+		want   bool
+	}{
+		{"", true},
+		{webapp.TLSPolicyTransitional, true},
+		{webapp.TLSPolicyStrict, false},
+	} {
+		var offered bool
+		server := httptest.NewUnstartedServer(http.NotFoundHandler())
+		server.Config.ErrorLog = log.New(io.Discard, "", 0)
+		server.TLS = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+				offered = slices.Contains(hello.CipherSuites, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
+				return nil, nil
+			},
+		}
+		server.StartTLS()
+		pool := x509.NewCertPool()
+		pool.AddCert(server.Certificate())
+		client, err := webapp.NewHTTPClient(ctx, webapp.WithCustomCAPool(pool), webapp.WithTLSPolicy(tc.policy))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Get(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		client.CloseIdleConnections()
+		server.Close()
+		if got, want := offered, tc.want; got != want {
+			t.Errorf("%q: got %v, want %v", tc.policy, got, want)
+		}
+	}
 }
 
 // testNewHTTPClientKeyExchange verifies that NewHTTPClient will use ML-KEM or
-// P-384 for key exchange, but not the 256-bit classical curves.
+// P-384 for key exchange, and the 256-bit classical curves only if the policy
+// allows them.
 func testNewHTTPClientKeyExchange(ctx context.Context, t *testing.T) {
 	rootCert, rootKey := newCert(t, "test-ca", true, nil, nil)
 	serverCert, serverKey := newCert(t, "localhost", false, rootCert, rootKey)
@@ -292,18 +350,24 @@ func testNewHTTPClientKeyExchange(ctx context.Context, t *testing.T) {
 	rootPool.AddCert(rootCert)
 
 	for _, tc := range []struct {
-		curve tls.CurveID
-		ok    bool
+		policy webapp.TLSPolicy
+		curve  tls.CurveID
+		ok     bool
 	}{
-		{tls.X25519MLKEM768, true},
-		{tls.SecP256r1MLKEM768, true},
-		{tls.SecP384r1MLKEM1024, true},
-		{tls.MLKEM1024, true},
-		{tls.CurveP384, true},
-		{tls.X25519, false},
-		{tls.CurveP256, false},
+		{webapp.TLSPolicyStrict, tls.X25519MLKEM768, true},
+		{webapp.TLSPolicyStrict, tls.SecP256r1MLKEM768, true},
+		{webapp.TLSPolicyStrict, tls.SecP384r1MLKEM1024, true},
+		{webapp.TLSPolicyStrict, tls.MLKEM1024, true},
+		{webapp.TLSPolicyStrict, tls.CurveP384, true},
+		{webapp.TLSPolicyStrict, tls.X25519, false},
+		{webapp.TLSPolicyStrict, tls.CurveP256, false},
+		{webapp.TLSPolicyTransitional, tls.X25519MLKEM768, true},
+		{webapp.TLSPolicyTransitional, tls.X25519, true},
+		{"", tls.CurveP384, true},
+		{"", tls.X25519, true},
+		{"", tls.CurveP256, true},
 	} {
-		t.Run(tc.curve.String(), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s-%v", tc.policy, tc.curve), func(t *testing.T) {
 			server := httptest.NewUnstartedServer(http.NotFoundHandler())
 			server.Config.ErrorLog = log.New(io.Discard, "", 0)
 			server.TLS = &tls.Config{
@@ -316,7 +380,8 @@ func testNewHTTPClientKeyExchange(ctx context.Context, t *testing.T) {
 			}
 			server.StartTLS()
 			defer server.Close()
-			client, err := webapp.NewHTTPClient(ctx, webapp.WithCustomCAPool(rootPool))
+			client, err := webapp.NewHTTPClient(ctx, webapp.WithCustomCAPool(rootPool),
+				webapp.WithTLSPolicy(tc.policy))
 			if err != nil {
 				t.Fatal(err)
 			}

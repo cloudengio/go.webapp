@@ -88,7 +88,9 @@ func (certManagerCmd) manageCerts(ctx context.Context, flags any, args []string)
 				httptracing.WithTraceResponse(httptracing.JSONResponseLogger)),
 		)
 	}
-	clientOpts = append(clientOpts, webapp.WithCustomCAPEMFile(cl.TestingCAPEM))
+	clientOpts = append(clientOpts,
+		webapp.WithCustomCAPEMFile(cl.TestingCAPEM),
+		webapp.WithTLSPolicy(acmeCfg.TLSPolicy))
 
 	mgr.Client.HTTPClient, err = webapp.NewHTTPClient(ctx, clientOpts...)
 	if err != nil {

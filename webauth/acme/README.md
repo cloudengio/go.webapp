@@ -91,6 +91,8 @@ type AutocertConfig struct {
 	RenewBefore time.Duration `yaml:"renew_before"`  // How early certificates should be renewed before they expire.
 
 	AllowRSACertificates bool `yaml:"allow_rsa_certificates" doc:"if true, allow RSA certificates to be issued, otherwise only ECDSA certificates will be issued"`
+
+	TLSPolicy webapp.TLSPolicy `yaml:"tls_policy,omitempty" doc:"tls policy used by Manager.TLSConfig, one of transitional or strict, defaults to transitional"`
 }
 ```
 AutocertConfig represents the configuration required to create an
@@ -200,8 +202,8 @@ func (m *Manager) TLSConfig() *tls.Config
 TLSConfig returns a tls.Config obtained using from the underlying
 autocert.Manager, but with the GetCertificate function replaced with the
 Manager's GetCertificate function, which enforces the AllowRSACertificates
-setting. The minimum TLS version and key exchange groups are set to
-webapp.PreferredTLSMinVersion and webapp.PreferredCurves.
+setting. The minimum TLS version and key exchange groups are determined by
+AutocertConfig.TLSPolicy.
 
 
 
@@ -213,6 +215,8 @@ type ServiceFlags struct {
 	RenewBefore time.Duration `subcmd:"acme-renew-before,720h,how early certificates should be renewed before they expire."`
 	Email       string        `subcmd:"acme-email,,email to contact for information on the domain"`
 	UserAgent   string        `subcmd:"acme-user-agent,cloudeng.io/webapp/webauth/acme,'user agent to use when connecting to the acme service'"`
+
+	TLSPolicy webapp.TLSPolicy `subcmd:"acme-tls-policy,transitional,'tls policy, one of transitional or strict, strict requires post-quantum or P-384 key exchange'"`
 }
 ```
 ServiceFlags represents the flags required to configure an ACME client

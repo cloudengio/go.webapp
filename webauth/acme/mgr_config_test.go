@@ -258,10 +258,11 @@ func TestGetCertificateTLS13Autocert(t *testing.T) {
 	defer server.Close()
 
 	for _, curves := range [][]tls.CurveID{
-		webapp.PreferredCurves,
+		webapp.StrictCurves,
 		{tls.X25519MLKEM768, tls.X25519}, // no P-256.
 	} {
-		client, err := webapp.NewHTTPClient(ctx, webapp.WithCustomCAPEMFile(certFile))
+		client, err := webapp.NewHTTPClient(ctx, webapp.WithCustomCAPEMFile(certFile),
+			webapp.WithTLSPolicy(webapp.TLSPolicyStrict))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -332,6 +333,7 @@ func TestFlags(t *testing.T) {
 	}
 	err = flagSet.Parse([]string{
 		"--acme-renew-before=1h",
+		"--acme-tls-policy=strict",
 		"--acme-email=foo@bar"})
 	if err != nil {
 		t.Fatal(err)
@@ -352,6 +354,10 @@ func TestFlags(t *testing.T) {
 	err = hostPolicy(ctx, "not-there")
 	if err == nil || !strings.Contains(err.Error(), `host "not-there" not configured in HostWhitelist`) {
 		t.Errorf("missing or unexpected error: %v", err)
+	}
+
+	if got, want := cl.AutocertConfig().TLSPolicy, webapp.TLSPolicyStrict; got != want {
+		t.Errorf("got %v, want %v", got, want)
 	}
 
 	if got, want := mgr.Client.DirectoryURL, acme.LetsEncryptStaging; got != want {
@@ -465,8 +471,7 @@ func TestManagerTLSConfigKeyExchange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	serverCfg := newTestManager(t, false).TLSConfig()
-	serverCfg.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &cert, nil }
+	var serverCfg *tls.Config
 	server := httptest.NewUnstartedServer(http.NotFoundHandler())
 	server.Config.ErrorLog = log.New(io.Discard, "", 0)
 	server.TLS = &tls.Config{
@@ -478,20 +483,38 @@ func TestManagerTLSConfigKeyExchange(t *testing.T) {
 	server.StartTLS()
 	defer server.Close()
 
+	if _, err := acme.NewAutocertManager(autocert.DirCache(dir), acme.AutocertConfig{TLSPolicy: "bad"}); err == nil {
+		t.Error("expected an error for an unknown policy")
+	}
+
+	strict, transitional := webapp.TLSPolicyStrict, webapp.TLSPolicyTransitional
 	for _, tc := range []struct {
+		policy     webapp.TLSPolicy
 		curve      tls.CurveID
 		maxVersion uint16
 		errMsg     string
 	}{
-		{tls.X25519MLKEM768, tls.VersionTLS13, ""},
-		{tls.SecP256r1MLKEM768, tls.VersionTLS13, ""},
-		{tls.SecP384r1MLKEM1024, tls.VersionTLS13, ""},
-		{tls.MLKEM1024, tls.VersionTLS13, ""},
-		{tls.CurveP384, tls.VersionTLS13, ""},
-		{tls.X25519, tls.VersionTLS13, "handshake failure"},
-		{tls.CurveP256, tls.VersionTLS13, "handshake failure"},
-		{tls.CurveP384, tls.VersionTLS12, "protocol version"},
+		{strict, tls.X25519MLKEM768, tls.VersionTLS13, ""},
+		{strict, tls.SecP256r1MLKEM768, tls.VersionTLS13, ""},
+		{strict, tls.SecP384r1MLKEM1024, tls.VersionTLS13, ""},
+		{strict, tls.MLKEM1024, tls.VersionTLS13, ""},
+		{strict, tls.CurveP384, tls.VersionTLS13, ""},
+		{strict, tls.X25519, tls.VersionTLS13, "handshake failure"},
+		{strict, tls.CurveP256, tls.VersionTLS13, "handshake failure"},
+		{strict, tls.CurveP384, tls.VersionTLS12, "protocol version"},
+		{transitional, tls.X25519MLKEM768, tls.VersionTLS13, ""},
+		{transitional, tls.X25519, tls.VersionTLS13, ""},
+		{"", tls.CurveP384, tls.VersionTLS13, ""},
+		{"", tls.X25519, tls.VersionTLS13, ""},
+		{"", tls.CurveP256, tls.VersionTLS13, ""},
+		{"", tls.CurveP384, tls.VersionTLS12, "protocol version"},
 	} {
+		mgr, err := acme.NewAutocertManager(autocert.DirCache(dir), acme.AutocertConfig{TLSPolicy: tc.policy})
+		if err != nil {
+			t.Fatal(err)
+		}
+		serverCfg = mgr.TLSConfig()
+		serverCfg.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &cert, nil }
 		conn, err := tls.Dial("tcp", server.Listener.Addr().String(), &tls.Config{
 			RootCAs:          pool,
 			ServerName:       "localhost",

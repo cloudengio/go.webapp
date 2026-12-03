@@ -57,6 +57,12 @@ func (testRedirectCmd) redirect(ctx context.Context, values any, _ []string) err
 		return err
 	}
 
+	if err := cfg.TLSCerts.TLSPolicy.Apply(tlsCfg); err != nil {
+		return err
+	}
+
+	webapp.LogNonStrictClients(ctx, tlsCfg)
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintf(w, "hello\n")

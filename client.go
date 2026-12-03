@@ -57,16 +57,23 @@ func WithDNSServer(addr string) HTTPClientOption {
 	}
 }
 
+// WithTLSPolicy configures the HTTP client to use the specified TLS policy.
+func WithTLSPolicy(policy TLSPolicy) HTTPClientOption {
+	return func(o *httpClientOptions) {
+		o.tlsPolicy = policy
+	}
+}
+
 type httpClientOptions struct {
 	caPEMFile       string
 	caPool          *x509.CertPool
 	tracingOpts     []httptracing.TraceRoundtripOption
 	dnsResolverAddr string
+	tlsPolicy       TLSPolicy
 }
 
 // NewHTTPClient creates a new HTTP client configured according to the specified options.
-// The client requires PreferredTLSMinVersion and will only use PreferredCurves
-// for key exchange.
+// TLSPolicyTransitional is used unless WithTLSPolicy is specified.
 func NewHTTPClient(ctx context.Context, opts ...HTTPClientOption) (*http.Client, error) {
 	options := &httpClientOptions{}
 	for _, opt := range opts {
@@ -74,9 +81,11 @@ func NewHTTPClient(ctx context.Context, opts ...HTTPClientOption) (*http.Client,
 	}
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{
-			MinVersion:       PreferredTLSMinVersion,
-			CurvePreferences: PreferredCurves,
+			MinVersion: tls.VersionTLS12, // overridden by the policy.
 		}}
+	if err := options.tlsPolicy.applyClient(transport.TLSClientConfig); err != nil {
+		return nil, err
+	}
 	if options.caPool != nil {
 		ctxlog.Logger(ctx).Warn("services.NewHTTPClient: using custom root CA pool")
 		transport.TLSClientConfig.RootCAs = options.caPool
