@@ -414,6 +414,10 @@ func TestSignatureAlgorithmsYAMLShortNames(t *testing.T) {
 			want: webapp.SignatureAlgorithms{x509.PureEd25519},
 		},
 		{
+			name: "mldsa",
+			want: webapp.SignatureAlgorithms{x509.MLDSA44, x509.MLDSA65, x509.MLDSA87},
+		},
+		{
 			name: "rsa-pss",
 			want: webapp.SignatureAlgorithms{x509.SHA256WithRSAPSS, x509.SHA384WithRSAPSS, x509.SHA512WithRSAPSS},
 		},

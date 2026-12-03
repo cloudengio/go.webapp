@@ -55,6 +55,16 @@ func TestParseSignatureAlgorithm(t *testing.T) {
 		t.Errorf("got %v, want %v", got, want)
 	}
 
+	for _, want := range []x509.SignatureAlgorithm{x509.MLDSA44, x509.MLDSA65, x509.MLDSA87} {
+		alg, err = webapp.ParseSignatureAlgorithm(want.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if alg != want {
+			t.Errorf("got %v, want %v", alg, want)
+		}
+	}
+
 	if _, err := webapp.ParseSignatureAlgorithm("not-a-real-algorithm"); err == nil {
 		t.Error("expected an error for an unknown signature algorithm name")
 	}
