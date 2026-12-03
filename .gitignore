@@ -25,6 +25,7 @@ go.work.sum
 .env
 
 .DS_Store
+go.webapp.code-workspace
 
 node_modules
 webapp-sample-vite

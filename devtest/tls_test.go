@@ -66,8 +66,8 @@ func TestNewSelfSignedCert(t *testing.T) {
 	certFile := filepath.Join(tmpDir, "cert.pem")
 	keyFile := filepath.Join(tmpDir, "key.pem")
 
-	// Test with default options (RSA key).
-	t.Run("DefaultRSA", func(t *testing.T) {
+	// Test with default options (ML-DSA-65 key).
+	t.Run("DefaultMLDSA", func(t *testing.T) {
 		if err := devtest.NewSelfSignedCert(certFile, keyFile); err != nil {
 			t.Fatalf("NewSelfSignedCert failed: %v", err)
 		}

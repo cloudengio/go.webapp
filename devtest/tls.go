@@ -9,6 +9,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -96,9 +97,9 @@ func CertOrganizations(orgs ...string) SelfSignedOption {
 
 func (opts *selfSignedCertOptions) setDefaults() error {
 	if opts.key == nil {
-		priv, err := rsa.GenerateKey(rand.Reader, 4096)
+		priv, err := mldsa.GenerateKey(mldsa.MLDSA65())
 		if err != nil {
-			return nil
+			return err
 		}
 		opts.key = priv
 	}
@@ -119,7 +120,7 @@ func (opts *selfSignedCertOptions) setDefaults() error {
 
 // NewSelfSignedCert creates a self signed certificate. Default values for
 // the supported options are:
-//   - an rsa 4096 bit private key will be generated and used.
+//   - an ML-DSA-65 private key will be generated and used.
 //   - "localhost" and "127.0.0.1" are used for the DNS and IP addresses
 //     included in the certificate.
 //   - certificates are valid from time.Now() and for 5 days.
@@ -215,6 +216,8 @@ func publicKey(priv any) any {
 		return &k.PublicKey
 	case ed25519.PrivateKey:
 		return k.Public().(ed25519.PublicKey)
+	case *mldsa.PrivateKey:
+		return k.Public()
 	default:
 		return nil
 	}

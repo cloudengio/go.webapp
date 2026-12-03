@@ -117,6 +117,7 @@ func prodServe(ctx context.Context, values any, _ []string) error {
 		return err
 	}
 
+	webapp.LogNonStrictClients(ctx, cfg)
 	ln, srv, err := webapp.NewTLSServer(ctx, cl.Address, router, cfg)
 	if err != nil {
 		return err
