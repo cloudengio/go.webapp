@@ -90,9 +90,14 @@ type AutocertConfig struct {
 	Provider    string        `yaml:"acme_provider"` // ACME service provider URL or 'letsencrypt' or 'letsencrypt-staging'.
 	RenewBefore time.Duration `yaml:"renew_before"`  // How early certificates should be renewed before they expire.
 
-	AllowRSACertificates bool `yaml:"allow_rsa_certificates" doc:"if true, allow RSA certificates to be issued, otherwise only ECDSA certificates will be issued"`
+	AllowRSACertificates bool `yaml:"allow_rsa_certificates" doc:"if true, allow RSA certificates to be issued for clients that do not support ECDSA, otherwise only ECDSA certificates will be issued"`
 
 	TLSPolicy webapp.TLSPolicy `yaml:"tls_policy,omitempty" doc:"tls policy used by Manager.TLSConfig, one of transitional or strict, defaults to transitional"`
+
+	// ClientTLSPolicy is for use, via webapp.WithTLSPolicy, when creating the
+	// HTTP client used to connect to the ACME service. It is validated, but not
+	// otherwise used, by NewAutocertManager, which does not configure an HTTP client.
+	ClientTLSPolicy webapp.TLSPolicy `yaml:"client_tls_policy,omitempty" doc:"tls policy for connecting to the acme service, one of transitional or strict, defaults to transitional"`
 }
 ```
 AutocertConfig represents the configuration required to create an
@@ -216,7 +221,8 @@ type ServiceFlags struct {
 	Email       string        `subcmd:"acme-email,,email to contact for information on the domain"`
 	UserAgent   string        `subcmd:"acme-user-agent,cloudeng.io/webapp/webauth/acme,'user agent to use when connecting to the acme service'"`
 
-	TLSPolicy webapp.TLSPolicy `subcmd:"acme-tls-policy,transitional,'tls policy, one of transitional or strict, strict requires post-quantum or P-384 key exchange'"`
+	TLSPolicy       webapp.TLSPolicy `subcmd:"acme-tls-policy,transitional,'tls policy for servers that use certificates obtained from the acme service, one of transitional or strict, strict requires post-quantum or P-384 key exchange'"`
+	ClientTLSPolicy webapp.TLSPolicy `subcmd:"acme-client-tls-policy,transitional,'tls policy for connecting to the acme service, one of transitional or strict, strict requires post-quantum or P-384 key exchange'"`
 }
 ```
 ServiceFlags represents the flags required to configure an ACME client

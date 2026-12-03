@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"slices"
 
 	"cloudeng.io/file"
 )
@@ -96,15 +97,10 @@ var PreferredCipherSuites = []uint16{
 // support none of those, the classical 256-bit curves. Note that crypto/tls
 // ignores the order of this list and uses its own preference order, which favors
 // the ML-KEM groups.
-var PreferredCurves = []tls.CurveID{
-	tls.X25519MLKEM768,
-	tls.SecP256r1MLKEM768,
-	tls.SecP384r1MLKEM1024,
-	tls.MLKEM1024,
-	tls.CurveP384,
+var PreferredCurves = slices.Concat(StrictCurves, []tls.CurveID{
 	tls.X25519,
 	tls.CurveP256,
-}
+})
 
 // StrictCurves is the set of key exchange groups/curves allowed by
 // TLSPolicyStrict. It consists of the post-quantum ML-KEM groups, both hybrid

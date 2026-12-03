@@ -99,25 +99,36 @@ func (p TLSPolicy) curves() []tls.CurveID {
 }
 
 // LogNonStrictClients configures cfg to log a warning, using the logger in ctx,
-// for every connection from a client that cannot connect to a server that uses
-// TLSPolicyStrict, that is, one that does not support TLS 1.3 or any of
-// StrictCurves. The check is based on what the client supports rather than
-// what is negotiated. Any existing GetConfigForClient function is preserved.
+// for every connection that cfg allows but that would be rejected if
+// TLSPolicyStrict were used, that is, from a client that does not support
+// TLS 1.3 or any of StrictCurves. Clients that cfg already rejects because of
+// their TLS versions or key exchange groups are not logged. The check is based
+// on what the client supports rather than what is negotiated. Any existing
+// GetConfigForClient function is preserved and any tls.Config that it returns
+// is used, in place of cfg, to determine which clients are allowed.
 func LogNonStrictClients(ctx context.Context, cfg *tls.Config) {
 	logger := ctxlog.Logger(ctx)
 	existing := cfg.GetConfigForClient
 	cfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-		if !supportsStrict(hello) {
+		var override *tls.Config
+		if existing != nil {
+			var err error
+			if override, err = existing(hello); err != nil {
+				return nil, err
+			}
+		}
+		inUse := cfg
+		if override != nil {
+			inUse = override
+		}
+		if !supportsStrict(hello) && allowsClient(inUse, hello) {
 			logger.Warn("tls: client does not support the strict tls policy",
 				"server_name", hello.ServerName,
 				"remote_addr", RemoteAddrFromClientHello(hello),
 				"tls_versions", TLSVersions(hello.SupportedVersions).String(),
 				"supported_curves", TLSCurves(hello.SupportedCurves).String())
 		}
-		if existing != nil {
-			return existing(hello)
-		}
-		return nil, nil
+		return override, nil
 	}
 }
 
@@ -126,4 +137,30 @@ func supportsStrict(hello *tls.ClientHelloInfo) bool {
 		slices.ContainsFunc(hello.SupportedCurves, func(c tls.CurveID) bool {
 			return slices.Contains(StrictCurves, c)
 		})
+}
+
+// allowsClient returns false if the TLS versions or key exchange groups
+// supported by the client have nothing in common with those allowed by cfg.
+func allowsClient(cfg *tls.Config, hello *tls.ClientHelloInfo) bool {
+	minVersion, maxVersion := cfg.MinVersion, cfg.MaxVersion
+	if minVersion == 0 {
+		minVersion = tls.VersionTLS12 // the crypto/tls default.
+	}
+	if maxVersion == 0 {
+		maxVersion = tls.VersionTLS13
+	}
+	// Test for a range since clients may include GREASE (RFC 8701) values,
+	// which can be larger than any real version.
+	if !slices.ContainsFunc(hello.SupportedVersions, func(v uint16) bool {
+		return v >= minVersion && v <= maxVersion
+	}) {
+		return false
+	}
+	// TLS 1.2 clients need not specify any curves.
+	if len(cfg.CurvePreferences) == 0 || len(hello.SupportedCurves) == 0 {
+		return true
+	}
+	return slices.ContainsFunc(hello.SupportedCurves, func(c tls.CurveID) bool {
+		return slices.Contains(cfg.CurvePreferences, c)
+	})
 }

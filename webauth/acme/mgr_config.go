@@ -44,17 +44,19 @@ type ServiceFlags struct {
 	Email       string        `subcmd:"acme-email,,email to contact for information on the domain"`
 	UserAgent   string        `subcmd:"acme-user-agent,cloudeng.io/webapp/webauth/acme,'user agent to use when connecting to the acme service'"`
 
-	TLSPolicy webapp.TLSPolicy `subcmd:"acme-tls-policy,transitional,'tls policy, one of transitional or strict, strict requires post-quantum or P-384 key exchange'"`
+	TLSPolicy       webapp.TLSPolicy `subcmd:"acme-tls-policy,transitional,'tls policy for servers that use certificates obtained from the acme service, one of transitional or strict, strict requires post-quantum or P-384 key exchange'"`
+	ClientTLSPolicy webapp.TLSPolicy `subcmd:"acme-client-tls-policy,transitional,'tls policy for connecting to the acme service, one of transitional or strict, strict requires post-quantum or P-384 key exchange'"`
 }
 
 // AutocertConfig converts the flag values to a AutocertConfig instance.
 func (f ServiceFlags) AutocertConfig() AutocertConfig {
 	return AutocertConfig{
-		Provider:    f.Provider,
-		RenewBefore: f.RenewBefore,
-		Email:       f.Email,
-		UserAgent:   f.UserAgent,
-		TLSPolicy:   f.TLSPolicy,
+		Provider:        f.Provider,
+		RenewBefore:     f.RenewBefore,
+		Email:           f.Email,
+		UserAgent:       f.UserAgent,
+		TLSPolicy:       f.TLSPolicy,
+		ClientTLSPolicy: f.ClientTLSPolicy,
 	}
 }
 
@@ -69,9 +71,14 @@ type AutocertConfig struct {
 	Provider    string        `yaml:"acme_provider"` // ACME service provider URL or 'letsencrypt' or 'letsencrypt-staging'.
 	RenewBefore time.Duration `yaml:"renew_before"`  // How early certificates should be renewed before they expire.
 
-	AllowRSACertificates bool `yaml:"allow_rsa_certificates" doc:"if true, allow RSA certificates to be issued, otherwise only ECDSA certificates will be issued"`
+	AllowRSACertificates bool `yaml:"allow_rsa_certificates" doc:"if true, allow RSA certificates to be issued for clients that do not support ECDSA, otherwise only ECDSA certificates will be issued"`
 
 	TLSPolicy webapp.TLSPolicy `yaml:"tls_policy,omitempty" doc:"tls policy used by Manager.TLSConfig, one of transitional or strict, defaults to transitional"`
+
+	// ClientTLSPolicy is for use, via webapp.WithTLSPolicy, when creating the
+	// HTTP client used to connect to the ACME service. It is validated, but not
+	// otherwise used, by NewAutocertManager, which does not configure an HTTP client.
+	ClientTLSPolicy webapp.TLSPolicy `yaml:"client_tls_policy,omitempty" doc:"tls policy for connecting to the acme service, one of transitional or strict, defaults to transitional"`
 }
 
 func (ac AutocertConfig) DirectoryURL() string {
@@ -120,7 +127,10 @@ func NewAutocertManager(cache autocert.Cache, cl AutocertConfig, allowedHosts ..
 		return nil, fmt.Errorf("no cache provided")
 	}
 	if err := cl.TLSPolicy.Validate(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("tls policy: %w", err)
+	}
+	if err := cl.ClientTLSPolicy.Validate(); err != nil {
+		return nil, fmt.Errorf("client tls policy: %w", err)
 	}
 	hostPolicy := autocert.HostWhitelist(allowedHosts...)
 
@@ -154,7 +164,13 @@ func NewAutocertManager(cache autocert.Cache, cl AutocertConfig, allowedHosts ..
 		tlsPolicy: cl.TLSPolicy,
 	}
 	if cl.AllowRSACertificates {
-		lmgr.getCertificate = mgr.GetCertificate
+		lmgr.getCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			// Without this autocert would use RSA for all TLS 1.3 only clients.
+			if SupportsECDSA(hello) {
+				hello = autocertECDSAHello(hello)
+			}
+			return mgr.GetCertificate(hello)
+		}
 	} else {
 		lmgr.getCertificate = GetCertificateECDSAOnly(mgr.GetCertificate)
 	}

@@ -60,15 +60,10 @@ instances created by this package.
 
 ### PreferredCurves
 ```go
-PreferredCurves = []tls.CurveID{
-	tls.X25519MLKEM768,
-	tls.SecP256r1MLKEM768,
-	tls.SecP384r1MLKEM1024,
-	tls.MLKEM1024,
-	tls.CurveP384,
+PreferredCurves = slices.Concat(StrictCurves, []tls.CurveID{
 	tls.X25519,
 	tls.CurveP256,
-}
+})
 
 ```
 PreferredCurves is the set of key exchange groups/curves enabled for
@@ -137,10 +132,13 @@ HealthzHandler returns a handler that returns "ok" and a 200 status code.
 func LogNonStrictClients(ctx context.Context, cfg *tls.Config)
 ```
 LogNonStrictClients configures cfg to log a warning, using the logger in
-ctx, for every connection from a client that cannot connect to a server that
-uses TLSPolicyStrict, that is, one that does not support TLS 1.3 or any of
-StrictCurves. The check is based on what the client supports rather than
-what is negotiated. Any existing GetConfigForClient function is preserved.
+ctx, for every connection that cfg allows but that would be rejected if
+TLSPolicyStrict were used, that is, from a client that does not support
+TLS 1.3 or any of StrictCurves. Clients that cfg already rejects because of
+their TLS versions or key exchange groups are not logged. The check is based
+on what the client supports rather than what is negotiated. Any existing
+GetConfigForClient function is preserved and any tls.Config that it returns
+is used, in place of cfg, to determine which clients are allowed.
 
 ### Func NewHTTPClient
 ```go

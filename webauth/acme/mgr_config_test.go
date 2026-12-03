@@ -6,11 +6,15 @@ package acme_test
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
+	"crypto/x509"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -211,32 +215,28 @@ func TestSupportsPostQuantum(t *testing.T) {
 // ECDSA certificate for real, TLS 1.3 only, clients. The cache contains only
 // an ECDSA certificate, so the handshake fails if autocert asks for an RSA one.
 func TestGetCertificateTLS13Autocert(t *testing.T) {
+	for _, allowRSA := range []bool{false, true} {
+		t.Run(fmt.Sprintf("allow-rsa-%v", allowRSA), func(t *testing.T) {
+			testGetCertificateTLS13Autocert(t, allowRSA)
+		})
+	}
+}
+
+func testGetCertificateTLS13Autocert(t *testing.T, allowRSA bool) {
 	ctx := t.Context()
 	const host = "www.example.com"
 	dir := t.TempDir()
-	certFile, keyFile := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := devtest.NewSelfSignedCert(certFile, keyFile,
-		devtest.CertPrivateKey(key), devtest.CertDNSHosts(host)); err != nil {
-		t.Fatal(err)
-	}
-	keyPEM, err := os.ReadFile(keyFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	certPEM, err := os.ReadFile(certFile)
-	if err != nil {
-		t.Fatal(err)
-	}
 	cache := autocert.DirCache(filepath.Join(dir, "cache"))
-	if err := cache.Put(ctx, host, slices.Concat(keyPEM, certPEM)); err != nil {
-		t.Fatal(err)
-	}
+	certFile := cacheCert(t, cache, host, host, key)
 	// Use an unreachable ACME service so that no certificates can be issued.
-	mgr, err := acme.NewAutocertManager(cache, acme.AutocertConfig{Provider: "https://127.0.0.1:1/dir"}, host)
+	mgr, err := acme.NewAutocertManager(cache, acme.AutocertConfig{
+		Provider:             "https://127.0.0.1:1/dir",
+		AllowRSACertificates: allowRSA,
+	}, host)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,6 +280,85 @@ func TestGetCertificateTLS13Autocert(t *testing.T) {
 		if got, want := curve, tls.X25519MLKEM768; got != want {
 			t.Errorf("%v: got %v, want %v", curves, got, want)
 		}
+	}
+}
+
+// cacheCert stores a self signed certificate for host in the cache, in the
+// format used by autocert, and returns the name of a file containing it.
+func cacheCert(t *testing.T, cache autocert.Cache, cacheKey, host string, key crypto.PrivateKey) string {
+	t.Helper()
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	if err := devtest.NewSelfSignedCert(certFile, keyFile,
+		devtest.CertPrivateKey(key), devtest.CertDNSHosts(host)); err != nil {
+		t.Fatal(err)
+	}
+	keyPEM, err := os.ReadFile(keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, err := os.ReadFile(certFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.Put(t.Context(), cacheKey, slices.Concat(keyPEM, certPEM)); err != nil {
+		t.Fatal(err)
+	}
+	return certFile
+}
+
+// TestManagerGetCertificateAllowRSASelection verifies that, when RSA
+// certificates are allowed, they are used only for clients that do not support
+// ECDSA. Both types of certificate are cached.
+func TestManagerGetCertificateAllowRSASelection(t *testing.T) {
+	const host = "www.example.com"
+	cache := autocert.DirCache(t.TempDir())
+	ecdsaKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheCert(t, cache, host, host, ecdsaKey)
+	cacheCert(t, cache, host+"+rsa", host, rsaKey) // the key used by autocert.
+	mgr, err := acme.NewAutocertManager(cache, acme.AutocertConfig{
+		Provider:             "https://127.0.0.1:1/dir",
+		AllowRSACertificates: true,
+	}, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecdsaScheme := []tls.SignatureScheme{tls.PSSWithSHA256, tls.ECDSAWithP256AndSHA256}
+	rsaScheme := []tls.SignatureScheme{tls.PSSWithSHA256}
+	tls13Suite := []uint16{tls.TLS_AES_128_GCM_SHA256}
+	for _, tc := range []struct {
+		name    string
+		version uint16
+		schemes []tls.SignatureScheme
+		suites  []uint16
+		want    x509.PublicKeyAlgorithm
+	}{
+		{"tls 1.3 ecdsa", tls.VersionTLS13, ecdsaScheme, tls13Suite, x509.ECDSA},
+		{"tls 1.3 rsa", tls.VersionTLS13, rsaScheme, tls13Suite, x509.RSA},
+		{"tls 1.2 ecdsa", tls.VersionTLS12, ecdsaScheme, []uint16{ecdsaCipherSuite}, x509.ECDSA},
+		{"tls 1.2 rsa", tls.VersionTLS12, ecdsaScheme, []uint16{rsaCipherSuite}, x509.RSA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hello := helloWithConn(t, host, func(h *tls.ClientHelloInfo) {
+				h.SupportedVersions = []uint16{tc.version}
+				h.SignatureSchemes = tc.schemes
+				h.CipherSuites = tc.suites
+			})
+			cert, err := mgr.GetCertificate(hello)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cert.Leaf.PublicKeyAlgorithm; got != tc.want {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -357,6 +436,21 @@ func TestFlags(t *testing.T) {
 	}
 
 	if got, want := cl.AutocertConfig().TLSPolicy, webapp.TLSPolicyStrict; got != want {
+		t.Errorf("got %v, want %v", got, want)
+	}
+
+	if got, want := cl.AutocertConfig().ClientTLSPolicy, webapp.TLSPolicyTransitional; got != want {
+		t.Errorf("got %v, want %v", got, want)
+	}
+
+	if err := flagSet.Parse([]string{"--acme-tls-policy=transitional", "--acme-client-tls-policy=strict"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := cl.AutocertConfig()
+	if got, want := cfg.TLSPolicy, webapp.TLSPolicyTransitional; got != want {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if got, want := cfg.ClientTLSPolicy, webapp.TLSPolicyStrict; got != want {
 		t.Errorf("got %v, want %v", got, want)
 	}
 
@@ -483,8 +577,10 @@ func TestManagerTLSConfigKeyExchange(t *testing.T) {
 	server.StartTLS()
 	defer server.Close()
 
-	if _, err := acme.NewAutocertManager(autocert.DirCache(dir), acme.AutocertConfig{TLSPolicy: "bad"}); err == nil {
-		t.Error("expected an error for an unknown policy")
+	for _, cfg := range []acme.AutocertConfig{{TLSPolicy: "bad"}, {ClientTLSPolicy: "bad"}} {
+		if _, err := acme.NewAutocertManager(autocert.DirCache(dir), cfg); err == nil {
+			t.Error("expected an error for an unknown policy")
+		}
 	}
 
 	strict, transitional := webapp.TLSPolicyStrict, webapp.TLSPolicyTransitional

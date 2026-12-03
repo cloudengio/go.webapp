@@ -90,7 +90,7 @@ func (certManagerCmd) manageCerts(ctx context.Context, flags any, args []string)
 	}
 	clientOpts = append(clientOpts,
 		webapp.WithCustomCAPEMFile(cl.TestingCAPEM),
-		webapp.WithTLSPolicy(acmeCfg.TLSPolicy))
+		webapp.WithTLSPolicy(acmeCfg.ClientTLSPolicy))
 
 	mgr.Client.HTTPClient, err = webapp.NewHTTPClient(ctx, clientOpts...)
 	if err != nil {

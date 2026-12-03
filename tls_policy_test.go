@@ -7,6 +7,7 @@ package webapp_test
 import (
 	"bytes"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"log/slog"
 	"net/http"
@@ -162,5 +163,76 @@ func TestLogNonStrictClients(t *testing.T) {
 				t.Errorf("got %v, want %v: %v", got, want, out.String())
 			}
 		})
+	}
+}
+
+func TestLogNonStrictClientsRejected(t *testing.T) {
+	const grease = 0x7a7a
+	tls12, tls13 := []uint16{tls.VersionTLS12}, []uint16{tls.VersionTLS13, tls.VersionTLS12}
+	x25519, p521 := []tls.CurveID{tls.X25519}, []tls.CurveID{tls.CurveP521}
+	errRejected := errors.New("rejected")
+
+	configFor := func(policy webapp.TLSPolicy) *tls.Config {
+		cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+		if err := policy.Apply(cfg); err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	strict, transitional := webapp.TLSPolicyStrict, webapp.TLSPolicyTransitional
+	returns := func(cfg *tls.Config, err error) func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		return func(*tls.ClientHelloInfo) (*tls.Config, error) { return cfg, err }
+	}
+	allowsTLS12 := &tls.Config{MinVersion: tls.VersionTLS12}
+
+	for _, tc := range []struct {
+		name     string
+		cfg      *tls.Config
+		existing func(*tls.ClientHelloInfo) (*tls.Config, error)
+		versions []uint16
+		curves   []tls.CurveID
+		log      bool
+	}{
+		{"allowed", configFor(transitional), nil, tls13, x25519, true},
+		{"version rejected", configFor(transitional), nil, tls12, x25519, false},
+		{"version rejected with grease", configFor(transitional), nil, append([]uint16{grease}, tls12...), x25519, false},
+		{"allowed with grease", configFor(transitional), nil, append([]uint16{grease}, tls13...), x25519, true},
+		{"curve rejected", configFor(transitional), nil, tls13, p521, false},
+		{"already strict", configFor(strict), nil, tls13, x25519, false},
+		{"default config", &tls.Config{}, nil, tls12, x25519, true},                                //nolint:gosec // G402: tests the default version
+		{"default config, tls 1.1", &tls.Config{}, nil, []uint16{tls.VersionTLS11}, x25519, false}, //nolint:gosec // G402
+		{"tls 1.2 without curves", allowsTLS12, nil, tls12, nil, true},
+		{"max version", &tls.Config{MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12}, nil, []uint16{tls.VersionTLS13}, x25519, false}, //nolint:gosec // G402: tests a lower maximum version
+		{"existing allows", configFor(strict), returns(configFor(transitional), nil), tls13, x25519, true},
+		{"existing rejects", configFor(transitional), returns(configFor(strict), nil), tls13, x25519, false},
+		{"existing error", configFor(transitional), returns(nil, errRejected), tls13, x25519, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			ctx := ctxlog.WithLogger(t.Context(), slog.New(slog.NewJSONHandler(&out, nil)))
+			cfg := tc.cfg.Clone()
+			cfg.GetConfigForClient = tc.existing
+			webapp.LogNonStrictClients(ctx, cfg)
+			hello := &tls.ClientHelloInfo{SupportedVersions: tc.versions, SupportedCurves: tc.curves}
+			got, err := cfg.GetConfigForClient(hello)
+			var want *tls.Config
+			var wantErr error
+			if tc.existing != nil {
+				want, wantErr = tc.existing(hello)
+			}
+			if got != want || !errors.Is(err, wantErr) {
+				t.Errorf("got %p, %v, want %p, %v", got, err, want, wantErr)
+			}
+			if got, want := out.Len() > 0, tc.log; got != want {
+				t.Errorf("got %v, want %v: %v", got, want, out.String())
+			}
+		})
+	}
+}
+
+func TestPreferredCurvesIncludeStrict(t *testing.T) {
+	want := slices.Concat(webapp.StrictCurves, []tls.CurveID{tls.X25519, tls.CurveP256})
+	if got := webapp.PreferredCurves; len(webapp.StrictCurves) == 0 || !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }

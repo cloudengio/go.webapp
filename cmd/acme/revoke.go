@@ -57,7 +57,7 @@ func (revokeCmd) revokeUsingKey(ctx context.Context, flags any, args []string) e
 
 	httpClient, err := webapp.NewHTTPClient(ctx,
 		webapp.WithCustomCAPEMFile(cl.TestingCAPEM),
-		webapp.WithTLSPolicy(acmeCfg.TLSPolicy))
+		webapp.WithTLSPolicy(acmeCfg.ClientTLSPolicy))
 	if err != nil {
 		return fmt.Errorf("failed to create acme manager http client: %w", err)
 	}
