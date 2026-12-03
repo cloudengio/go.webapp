@@ -6,14 +6,26 @@ package acme_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"flag"
+	"io"
+	"log"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"cloudeng.io/cmdutil/flags"
+	"cloudeng.io/webapp"
+	"cloudeng.io/webapp/devtest"
 	"cloudeng.io/webapp/webauth/acme"
 	"golang.org/x/crypto/acme/autocert"
 )
@@ -100,12 +112,173 @@ func TestSupportsECDSA(t *testing.T) {
 			},
 			want: true,
 		},
+		{
+			name: "tls 1.3 only, ecdsa signature scheme, no P-256 key exchange",
+			hello: &tls.ClientHelloInfo{
+				SupportedVersions: []uint16{tls.VersionTLS13},
+				SignatureSchemes:  []tls.SignatureScheme{tls.PSSWithSHA256, tls.ECDSAWithP256AndSHA256},
+				SupportedCurves:   []tls.CurveID{tls.X25519MLKEM768, tls.X25519},
+				CipherSuites:      []uint16{tls.TLS_AES_128_GCM_SHA256},
+			},
+			want: true,
+		},
+		{
+			name: "tls 1.3 only, no ecdsa signature scheme",
+			hello: &tls.ClientHelloInfo{
+				SupportedVersions: []uint16{tls.VersionTLS13},
+				SignatureSchemes:  []tls.SignatureScheme{tls.PSSWithSHA256, tls.MLDSA65},
+				CipherSuites:      []uint16{tls.TLS_AES_128_GCM_SHA256},
+			},
+			want: false,
+		},
+		{
+			name: "tls 1.3 only, P-384 but not P-256 signature scheme",
+			hello: &tls.ClientHelloInfo{
+				SupportedVersions: []uint16{tls.VersionTLS13},
+				SignatureSchemes:  []tls.SignatureScheme{tls.ECDSAWithP384AndSHA384},
+				CipherSuites:      []uint16{tls.TLS_AES_128_GCM_SHA256},
+			},
+			want: false,
+		},
+		{
+			name: "tls 1.3 suites without tls 1.3 version",
+			hello: &tls.ClientHelloInfo{
+				SignatureSchemes: []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256},
+				CipherSuites:     []uint16{tls.TLS_AES_128_GCM_SHA256},
+			},
+			want: false,
+		},
+		{name: "nil hello", hello: nil, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := acme.SupportsECDSA(tc.hello); got != tc.want {
 				t.Errorf("got %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestSupportsPostQuantum(t *testing.T) {
+	tls12, tls13 := []uint16{tls.VersionTLS12}, []uint16{tls.VersionTLS13, tls.VersionTLS12}
+
+	if acme.SupportsMLDSA(nil) || acme.SupportsMLKEM(nil) {
+		t.Error("nil hello should not support any post-quantum algorithms")
+	}
+
+	for _, tc := range []struct {
+		scheme   tls.SignatureScheme
+		versions []uint16
+		want     bool
+	}{
+		{tls.MLDSA44, tls13, true},
+		{tls.MLDSA65, tls13, true},
+		{tls.MLDSA87, tls13, true},
+		{tls.ECDSAWithP256AndSHA256, tls13, false},
+		{tls.MLDSA65, tls12, false},
+	} {
+		hello := &tls.ClientHelloInfo{
+			SupportedVersions: tc.versions,
+			SignatureSchemes:  []tls.SignatureScheme{tls.PSSWithSHA256, tc.scheme},
+		}
+		if got := acme.SupportsMLDSA(hello); got != tc.want {
+			t.Errorf("SupportsMLDSA: %v %v: got %v, want %v", tc.scheme, tc.versions, got, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		curve    tls.CurveID
+		versions []uint16
+		want     bool
+	}{
+		{tls.X25519MLKEM768, tls13, true},
+		{tls.SecP256r1MLKEM768, tls13, true},
+		{tls.SecP384r1MLKEM1024, tls13, true},
+		{tls.MLKEM1024, tls13, true},
+		{tls.CurveP256, tls13, false},
+		{tls.X25519MLKEM768, tls12, false},
+	} {
+		hello := &tls.ClientHelloInfo{
+			SupportedVersions: tc.versions,
+			SupportedCurves:   []tls.CurveID{tls.X25519, tc.curve},
+		}
+		if got := acme.SupportsMLKEM(hello); got != tc.want {
+			t.Errorf("SupportsMLKEM: %v %v: got %v, want %v", tc.curve, tc.versions, got, tc.want)
+		}
+	}
+}
+
+// TestGetCertificateTLS13Autocert verifies that autocert itself selects an
+// ECDSA certificate for real, TLS 1.3 only, clients. The cache contains only
+// an ECDSA certificate, so the handshake fails if autocert asks for an RSA one.
+func TestGetCertificateTLS13Autocert(t *testing.T) {
+	ctx := t.Context()
+	const host = "www.example.com"
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := devtest.NewSelfSignedCert(certFile, keyFile,
+		devtest.CertPrivateKey(key), devtest.CertDNSHosts(host)); err != nil {
+		t.Fatal(err)
+	}
+	keyPEM, err := os.ReadFile(keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, err := os.ReadFile(certFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := autocert.DirCache(filepath.Join(dir, "cache"))
+	if err := cache.Put(ctx, host, slices.Concat(keyPEM, certPEM)); err != nil {
+		t.Fatal(err)
+	}
+	// Use an unreachable ACME service so that no certificates can be issued.
+	mgr, err := acme.NewAutocertManager(cache, acme.AutocertConfig{Provider: "https://127.0.0.1:1/dir"}, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var supportsMLDSA, supportsMLKEM bool
+	var curve tls.CurveID
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		curve = r.TLS.CurveID
+	}))
+	server.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		// Prevent httptest from using its own certificate.
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			supportsMLDSA, supportsMLKEM = acme.SupportsMLDSA(hello), acme.SupportsMLKEM(hello)
+			return mgr.TLSConfig(), nil
+		},
+	}
+	server.StartTLS()
+	defer server.Close()
+
+	for _, curves := range [][]tls.CurveID{
+		webapp.PreferredCurves,
+		{tls.X25519MLKEM768, tls.X25519}, // no P-256.
+	} {
+		client, err := webapp.NewHTTPClient(ctx, webapp.WithCustomCAPEMFile(certFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		transport := client.Transport.(*http.Transport)
+		transport.TLSClientConfig.ServerName = host
+		transport.TLSClientConfig.CurvePreferences = curves
+		resp, err := client.Get(server.URL)
+		if err != nil {
+			t.Fatalf("%v: %v", curves, err)
+		}
+		resp.Body.Close()
+		if !supportsMLDSA || !supportsMLKEM {
+			t.Errorf("%v: got mldsa %v, mlkem %v, want true for both", curves, supportsMLDSA, supportsMLKEM)
+		}
+		if got, want := curve, tls.X25519MLKEM768; got != want {
+			t.Errorf("%v: got %v, want %v", curves, got, want)
+		}
 	}
 }
 
@@ -269,5 +442,79 @@ func TestManagerTLSConfigWiresGetCertificate(t *testing.T) {
 	_, err := cfg.GetCertificate(hello)
 	if err == nil || !strings.Contains(err.Error(), "does not support ECDSA certificates") {
 		t.Errorf("got %v, want an ECDSA-unsupported error", err)
+	}
+}
+
+// TestManagerTLSConfigKeyExchange verifies, using real handshakes, the TLS
+// versions and key exchange groups accepted by the manager's tls.Config.
+func TestManagerTLSConfigKeyExchange(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	if err := devtest.NewSelfSignedCert(certFile, keyFile, devtest.CertPrivateKey(key)); err != nil {
+		t.Fatal(err)
+	}
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := devtest.CertPoolForTesting(certFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverCfg := newTestManager(t, false).TLSConfig()
+	serverCfg.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &cert, nil }
+	server := httptest.NewUnstartedServer(http.NotFoundHandler())
+	server.Config.ErrorLog = log.New(io.Discard, "", 0)
+	server.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			return serverCfg, nil
+		},
+	}
+	server.StartTLS()
+	defer server.Close()
+
+	for _, tc := range []struct {
+		curve      tls.CurveID
+		maxVersion uint16
+		errMsg     string
+	}{
+		{tls.X25519MLKEM768, tls.VersionTLS13, ""},
+		{tls.SecP256r1MLKEM768, tls.VersionTLS13, ""},
+		{tls.SecP384r1MLKEM1024, tls.VersionTLS13, ""},
+		{tls.MLKEM1024, tls.VersionTLS13, ""},
+		{tls.CurveP384, tls.VersionTLS13, ""},
+		{tls.X25519, tls.VersionTLS13, "handshake failure"},
+		{tls.CurveP256, tls.VersionTLS13, "handshake failure"},
+		{tls.CurveP384, tls.VersionTLS12, "protocol version"},
+	} {
+		conn, err := tls.Dial("tcp", server.Listener.Addr().String(), &tls.Config{
+			RootCAs:          pool,
+			ServerName:       "localhost",
+			MinVersion:       tls.VersionTLS12,
+			MaxVersion:       tc.maxVersion,
+			CurvePreferences: []tls.CurveID{tc.curve},
+		})
+		if tc.errMsg != "" {
+			if err == nil {
+				conn.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.errMsg) {
+				t.Errorf("%v %v: got %v, want error containing %q", tc.curve, tls.VersionName(tc.maxVersion), err, tc.errMsg)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%v: %v", tc.curve, err)
+			continue
+		}
+		if got, want := conn.ConnectionState().CurveID, tc.curve; got != want {
+			t.Errorf("got %v, want %v", got, want)
+		}
+		conn.Close()
 	}
 }

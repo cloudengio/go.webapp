@@ -50,6 +50,9 @@ var signatureAlgorithms = []x509.SignatureAlgorithm{
 	x509.SHA384WithRSAPSS,
 	x509.SHA512WithRSAPSS,
 	x509.PureEd25519,
+	x509.MLDSA44,
+	x509.MLDSA65,
+	x509.MLDSA87,
 }
 
 // ParseSignatureAlgorithm returns the x509.SignatureAlgorithm for the given
@@ -119,9 +122,9 @@ func (c CipherSuites) String() string {
 // SignatureAlgorithms is a list of x509 signature algorithm names, e.g.
 // "SHA256-RSA" as returned by x509.SignatureAlgorithm.String(). When
 // unmarshaled from YAML it accepts a list of such names, plus the special
-// shortnames "rsa", "dsa", "ecdsa", "ed25519" and "rsa-pss" which each expand
-// to every algorithm of that type, and converts them to the corresponding
-// crypto/x509 constants.
+// shortnames "rsa", "dsa", "ecdsa", "ed25519", "mldsa" and "rsa-pss" which
+// each expand to every algorithm of that type, and converts them to the
+// corresponding crypto/x509 constants.
 type SignatureAlgorithms []x509.SignatureAlgorithm
 
 // UnmarshalYAML implements yaml.Unmarshaler.
@@ -141,6 +144,8 @@ func (s *SignatureAlgorithms) UnmarshalYAML(node *yaml.Node) error {
 			algs = append(algs, x509.ECDSAWithSHA1, x509.ECDSAWithSHA256, x509.ECDSAWithSHA384, x509.ECDSAWithSHA512)
 		case "ed25519":
 			algs = append(algs, x509.PureEd25519)
+		case "mldsa":
+			algs = append(algs, x509.MLDSA44, x509.MLDSA65, x509.MLDSA87)
 		case "rsa-pss":
 			algs = append(algs, x509.SHA256WithRSAPSS, x509.SHA384WithRSAPSS, x509.SHA512WithRSAPSS)
 		default:

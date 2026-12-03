@@ -96,10 +96,14 @@ func (m *Manager) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, 
 
 // TLSConfig returns a tls.Config obtained using from the underlying autocert.Manager,
 // but with the GetCertificate function replaced with the Manager's GetCertificate
-// function, which enforces the AllowRSACertificates setting.
+// function, which enforces the AllowRSACertificates setting. The minimum TLS
+// version and key exchange groups are set to webapp.PreferredTLSMinVersion and
+// webapp.PreferredCurves.
 func (m *Manager) TLSConfig() *tls.Config {
 	cfg := m.Manager.TLSConfig()
 	cfg.GetCertificate = m.GetCertificate
+	cfg.MinVersion = webapp.PreferredTLSMinVersion
+	cfg.CurvePreferences = slices.Clone(webapp.PreferredCurves)
 	return cfg
 }
 
@@ -151,6 +155,9 @@ func NewAutocertManager(cache autocert.Cache, cl AutocertConfig, allowedHosts ..
 // GetCertificateECDSAOnly returns a GetCertificate function that wraps the
 // provided autocert.Manager's GetCertificate function with a check that the client
 // supports ECDSA certificates, returning an error if not.
+// The hello passed to getCert is amended, if need be, so that autocert, which
+// only recognizes ECDSA support when advertised via TLS 1.2 cipher suites, will
+// also select an ECDSA certificate for clients that only support TLS 1.3.
 func GetCertificateECDSAOnly(getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	return func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		if hello != nil && !SupportsECDSA(hello) {
@@ -169,16 +176,77 @@ func GetCertificateECDSAOnly(getCert func(*tls.ClientHelloInfo) (*tls.Certificat
 				"supported_curves", webapp.TLSCurves(hello.SupportedCurves).String())
 			return nil, fmt.Errorf("hello for %s from %s does not support ECDSA certificates", hello.ServerName, webapp.RemoteAddrFromClientHello(hello))
 		}
-		return getCert(hello)
+		return getCert(autocertECDSAHello(hello))
 	}
 }
 
-// SupportsECDSA returns true if the client requests supports ECDSA certificates
-// Taken from acme/autocert.go
+// autocertECDSAHello returns a hello that autocert's internal supportsECDSA
+// function will recognize as supporting ECDSA. That function ignores TLS 1.3
+// and hence requires a TLS 1.2 ECDSA cipher suite and, if any curves are
+// specified, P-256; without these autocert would use an RSA certificate.
+// It must only be called for a nil hello or one for which SupportsECDSA is true.
+// The original hello is never modified, and is returned as is if no changes
+// are required.
+func autocertECDSAHello(hello *tls.ClientHelloInfo) *tls.ClientHelloInfo {
+	if hello == nil || supportsECDSATLS12(hello) {
+		return hello
+	}
+	amended := *hello
+	amended.CipherSuites = append(slices.Clone(hello.CipherSuites),
+		tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
+	if hello.SupportedCurves != nil {
+		amended.SupportedCurves = append(slices.Clone(hello.SupportedCurves), tls.CurveP256)
+	}
+	return &amended
+}
+
+// SupportsECDSA returns true if the client supports the P-256 ECDSA
+// certificates issued by autocert. For TLS 1.3 this is determined solely by the
+// signature schemes, since TLS 1.3 cipher suites do not specify the
+// certificate type and its supported groups apply only to key exchange. For
+// earlier versions the test is the same as that used by autocert.
 func SupportsECDSA(hello *tls.ClientHelloInfo) bool {
 	if hello == nil {
 		return false
 	}
+	if supportsTLS13(hello) && slices.Contains(hello.SignatureSchemes, tls.ECDSAWithP256AndSHA256) {
+		return true
+	}
+	return supportsECDSATLS12(hello)
+}
+
+// SupportsMLDSA returns true if the client supports certificates that use the
+// post-quantum ML-DSA signature algorithm, with any of the ML-DSA-44, ML-DSA-65
+// or ML-DSA-87 parameter sets. ML-DSA requires TLS 1.3. Note that autocert
+// cannot currently obtain ML-DSA certificates.
+func SupportsMLDSA(hello *tls.ClientHelloInfo) bool {
+	return supportsTLS13(hello) && slices.ContainsFunc(hello.SignatureSchemes,
+		func(s tls.SignatureScheme) bool {
+			return s == tls.MLDSA44 || s == tls.MLDSA65 || s == tls.MLDSA87
+		})
+}
+
+// SupportsMLKEM returns true if the client supports post-quantum key exchange
+// using ML-KEM, either as a hybrid with an elliptic curve or on its own. ML-KEM
+// requires TLS 1.3. Key exchange is independent of the type of certificate used.
+func SupportsMLKEM(hello *tls.ClientHelloInfo) bool {
+	return supportsTLS13(hello) && slices.ContainsFunc(hello.SupportedCurves,
+		func(c tls.CurveID) bool {
+			switch c {
+			case tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024, tls.MLKEM1024:
+				return true
+			}
+			return false
+		})
+}
+
+func supportsTLS13(hello *tls.ClientHelloInfo) bool {
+	return hello != nil && slices.Contains(hello.SupportedVersions, tls.VersionTLS13)
+}
+
+// supportsECDSATLS12 is taken from acme/autocert.go and must accept only
+// those hellos that autocert itself accepts.
+func supportsECDSATLS12(hello *tls.ClientHelloInfo) bool {
 	if hello.SignatureSchemes != nil {
 		ecdsaOK := false
 	schemeLoop:

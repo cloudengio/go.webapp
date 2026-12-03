@@ -79,11 +79,19 @@ var PreferredCipherSuites = []uint16{
 	tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
 }
 
-// PreferredCurves is the list of preferred elliptic curves
-// for tls.Config instances created by this package.
+// PreferredCurves is the set of key exchange groups/curves enabled
+// for tls.Config instances created by this package. It consists of the
+// post-quantum ML-KEM groups, both hybrid and pure, with P-384 as the only
+// classical fallback for peers that do not support ML-KEM. The classical 256-bit
+// curves, X25519 and P-256, are intentionally excluded other than as a component
+// of a hybrid group. Note that crypto/tls ignores the order of this list and
+// uses its own preference order, which favors the ML-KEM groups.
 var PreferredCurves = []tls.CurveID{
-	tls.X25519,
-	tls.CurveP256,
+	tls.X25519MLKEM768,
+	tls.SecP256r1MLKEM768,
+	tls.SecP384r1MLKEM1024,
+	tls.MLKEM1024,
+	tls.CurveP384,
 }
 
 // PreferredTLSMinVersion is the preferred minimum TLS version

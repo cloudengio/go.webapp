@@ -25,6 +25,9 @@ var signatureSchemes = []tls.SignatureScheme{
 	tls.ECDSAWithP384AndSHA384,
 	tls.ECDSAWithP521AndSHA512,
 	tls.Ed25519,
+	tls.MLDSA44,
+	tls.MLDSA65,
+	tls.MLDSA87,
 	tls.PKCS1WithSHA1,
 	tls.ECDSAWithSHA1,
 }
@@ -93,6 +96,7 @@ var curveIDs = []tls.CurveID{
 	tls.X25519MLKEM768,
 	tls.SecP256r1MLKEM768,
 	tls.SecP384r1MLKEM1024,
+	tls.MLKEM1024,
 }
 
 // ParseCurveID returns the tls.CurveID for the given name, as returned by

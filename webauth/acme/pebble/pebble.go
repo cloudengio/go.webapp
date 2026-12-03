@@ -404,7 +404,7 @@ func (pc Config) GetIssuingCert(ctx context.Context, id int) ([]byte, error) {
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{
 				RootCAs:    pc.pebbleCA,
-				MinVersion: tls.VersionTLS12,
+				MinVersion: tls.VersionTLS13,
 			},
 		},
 	}

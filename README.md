@@ -61,13 +61,21 @@ instances created by this package.
 ### PreferredCurves
 ```go
 PreferredCurves = []tls.CurveID{
-	tls.X25519,
-	tls.CurveP256,
+	tls.X25519MLKEM768,
+	tls.SecP256r1MLKEM768,
+	tls.SecP384r1MLKEM1024,
+	tls.MLKEM1024,
+	tls.CurveP384,
 }
 
 ```
-PreferredCurves is the list of preferred elliptic curves for tls.Config
-instances created by this package.
+PreferredCurves is the set of key exchange groups/curves enabled
+for tls.Config instances created by this package. It consists of the
+post-quantum ML-KEM groups, both hybrid and pure, with P-384 as the only
+classical fallback for peers that do not support ML-KEM. The classical
+256-bit curves, X25519 and P-256, are intentionally excluded other than as a
+component of a hybrid group. Note that crypto/tls ignores the order of this
+list and uses its own preference order, which favors the ML-KEM groups.
 
 ### PreferredSignatureSchemes
 ```go
@@ -112,7 +120,8 @@ HealthzHandler returns a handler that returns "ok" and a 200 status code.
 func NewHTTPClient(ctx context.Context, opts ...HTTPClientOption) (*http.Client, error)
 ```
 NewHTTPClient creates a new HTTP client configured according to the
-specified options.
+specified options. The client requires PreferredTLSMinVersion and will only
+use PreferredCurves for key exchange.
 
 ### Func NewHTTPServer
 ```go
@@ -787,9 +796,9 @@ type SignatureAlgorithms []x509.SignatureAlgorithm
 SignatureAlgorithms is a list of x509 signature algorithm names, e.g.
 "SHA256-RSA" as returned by x509.SignatureAlgorithm.String(). When
 unmarshaled from YAML it accepts a list of such names, plus the special
-shortnames "rsa", "dsa", "ecdsa", "ed25519" and "rsa-pss" which each expand
-to every algorithm of that type, and converts them to the corresponding
-crypto/x509 constants.
+shortnames "rsa", "dsa", "ecdsa", "ed25519", "mldsa" and "rsa-pss" which
+each expand to every algorithm of that type, and converts them to the
+corresponding crypto/x509 constants.
 
 ### Methods
 

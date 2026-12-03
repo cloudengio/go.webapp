@@ -13,6 +13,8 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"io"
+	"log"
 	"log/slog"
 	"math/big"
 	"net"
@@ -27,7 +29,6 @@ import (
 
 	"cloudeng.io/net/http/httptracing"
 	"cloudeng.io/webapp"
-	"cloudeng.io/webapp/webauth/acme"
 )
 
 func noCertError() string {
@@ -96,7 +97,8 @@ func TestNewHTTPClient(t *testing.T) {
 	t.Run("with-custom-ca", func(t *testing.T) { testNewHTTPClientWithCustomCA(ctx, t) })
 	t.Run("with-dns-resolver-addr", func(t *testing.T) { testNewHTTPClientWithDNSServer(ctx, t) })
 	t.Run("with-tracing", func(t *testing.T) { testNewHTTPClientWithTracing(ctx, t) })
-	t.Run("client-hello-supports-ecdsa", func(t *testing.T) { testNewHTTPClientHelloSupportsECDSA(ctx, t) })
+	t.Run("key-exchange", func(t *testing.T) { testNewHTTPClientKeyExchange(ctx, t) })
+	t.Run("requires-tls13", func(t *testing.T) { testNewHTTPClientRequiresTLS13(ctx, t) })
 }
 
 func testNewHTTPClientDefault(ctx context.Context, t *testing.T) {
@@ -207,38 +209,24 @@ func testNewHTTPClientWithDNSServer(ctx context.Context, t *testing.T) {
 	}
 }
 
-// testNewHTTPClientHelloSupportsECDSA is a regression test for a bug where
-// NewHTTPClient's transport forced MinVersion to TLS 1.3, which causes Go's
-// TLS client to omit the configured CipherSuites from the wire ClientHello
-// entirely (TLS 1.3 ignores that field and only ever offers its fixed AEAD
-// suite list). That, in turn, made acme.SupportsECDSA(hello) - which looks
-// for legacy TLS_ECDHE_ECDSA_* suite IDs in hello.CipherSuites - report that
-// the client did not support ECDSA certificates, even though it does.
-func testNewHTTPClientHelloSupportsECDSA(ctx context.Context, t *testing.T) {
+// testNewHTTPClientRequiresTLS13 verifies that NewHTTPClient negotiates
+// TLS 1.3 and rejects servers that only support TLS 1.2 or older.
+func testNewHTTPClientRequiresTLS13(ctx context.Context, t *testing.T) {
 	rootCert, rootKey := newCert(t, "test-ca", true, nil, nil)
 	serverCert, serverKey := newCert(t, "localhost", false, rootCert, rootKey)
 
-	var capturedHello *tls.ClientHelloInfo
 	var capturedVersion uint16
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		capturedVersion = r.TLS.Version
 		w.WriteHeader(http.StatusOK)
 	}))
-	// Set Certificates explicitly (rather than relying on GetCertificate) so
-	// that httptest.Server.StartTLS does not inject its own default cert
-	// (it only does so when Certificates is empty, regardless of
-	// GetCertificate), and use GetConfigForClient - which fires for every
-	// connection irrespective of how the certificate is selected - to
-	// capture the ClientHelloInfo.
 	server.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		MaxVersion: tls.VersionTLS13,
 		Certificates: []tls.Certificate{{
 			Certificate: [][]byte{serverCert.Raw},
 			PrivateKey:  serverKey,
 		}},
-		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			capturedHello = hello
-			return nil, nil
-		},
 	}
 	server.StartTLS()
 	defer server.Close()
@@ -256,23 +244,101 @@ func testNewHTTPClientHelloSupportsECDSA(ctx context.Context, t *testing.T) {
 		t.Fatalf("NewHTTPClient failed: %v", err)
 	}
 
-	// Use "localhost" rather than the server's 127.0.0.1 URL so that the
-	// client sends an SNI ServerName (Go's TLS client omits SNI for IP
-	// literals), matching real-world usage against a named host.
 	resp, err := client.Get("https://localhost:" + port)
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
 	resp.Body.Close()
 
-	if capturedHello == nil {
-		t.Fatal("server did not observe a ClientHelloInfo")
-	}
-	if !acme.SupportsECDSA(capturedHello) {
-		t.Errorf("acme.SupportsECDSA(hello) = false, want true; CipherSuites: %v", capturedHello.CipherSuites)
-	}
 	if capturedVersion != tls.VersionTLS13 {
 		t.Errorf("negotiated TLS version = %#x, want TLS 1.3 (%#x)", capturedVersion, tls.VersionTLS13)
+	}
+
+	// Verify a TLS 1.2-only server is rejected.
+	tls12Server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	tls12Server.TLS = &tls.Config{ //nolint:gosec // G402: deliberately limited to TLS 1.2
+		MinVersion: tls.VersionTLS12,
+		MaxVersion: tls.VersionTLS12,
+		Certificates: []tls.Certificate{{
+			Certificate: [][]byte{serverCert.Raw},
+			PrivateKey:  serverKey,
+		}},
+	}
+	tls12Server.StartTLS()
+	defer tls12Server.Close()
+
+	_, tls12Port, err := net.SplitHostPort(strings.TrimPrefix(tls12Server.URL, "https://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err = client.Get("https://localhost:" + tls12Port)
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("expected TLS 1.2-only server to be rejected, but request succeeded")
+	}
+	if !strings.Contains(err.Error(), "protocol version") {
+		t.Errorf("expected a protocol version error, got: %v", err)
+	}
+}
+
+// testNewHTTPClientKeyExchange verifies that NewHTTPClient will use ML-KEM or
+// P-384 for key exchange, but not the 256-bit classical curves.
+func testNewHTTPClientKeyExchange(ctx context.Context, t *testing.T) {
+	rootCert, rootKey := newCert(t, "test-ca", true, nil, nil)
+	serverCert, serverKey := newCert(t, "localhost", false, rootCert, rootKey)
+	rootPool := x509.NewCertPool()
+	rootPool.AddCert(rootCert)
+
+	for _, tc := range []struct {
+		curve tls.CurveID
+		ok    bool
+	}{
+		{tls.X25519MLKEM768, true},
+		{tls.SecP256r1MLKEM768, true},
+		{tls.SecP384r1MLKEM1024, true},
+		{tls.MLKEM1024, true},
+		{tls.CurveP384, true},
+		{tls.X25519, false},
+		{tls.CurveP256, false},
+	} {
+		t.Run(tc.curve.String(), func(t *testing.T) {
+			server := httptest.NewUnstartedServer(http.NotFoundHandler())
+			server.Config.ErrorLog = log.New(io.Discard, "", 0)
+			server.TLS = &tls.Config{
+				MinVersion:       tls.VersionTLS13,
+				CurvePreferences: []tls.CurveID{tc.curve},
+				Certificates: []tls.Certificate{{
+					Certificate: [][]byte{serverCert.Raw},
+					PrivateKey:  serverKey,
+				}},
+			}
+			server.StartTLS()
+			defer server.Close()
+			client, err := webapp.NewHTTPClient(ctx, webapp.WithCustomCAPool(rootPool))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, port, err := net.SplitHostPort(server.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := client.Get("https://localhost:" + port)
+			if err != nil {
+				if tc.ok || !strings.Contains(err.Error(), "handshake failure") {
+					t.Errorf("unexpected error: %v", err)
+				}
+				return
+			}
+			defer resp.Body.Close()
+			if !tc.ok {
+				t.Fatal("expected the handshake to fail")
+			}
+			if got, want := resp.TLS.CurveID, tc.curve; got != want {
+				t.Errorf("got %v, want %v", got, want)
+			}
+		})
 	}
 }
 
