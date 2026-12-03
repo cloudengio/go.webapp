@@ -7,6 +7,7 @@ package jwtutil_test
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -69,6 +70,16 @@ func newED25519Key(t *testing.T) (context.Context, keys.Info) {
 	info, err := jwtutil.NewED25519KeyInfo(testKeyUser, testKeyID)
 	if err != nil {
 		t.Fatalf("NewED25519KeyInfo: %v", err)
+	}
+	ctx := keys.ContextWithKey(context.Background(), info)
+	return ctx, jwtutil.CloneKeyInfoForPublicKey(info)
+}
+
+func newMLDSA65Key(t *testing.T) (context.Context, keys.Info) {
+	t.Helper()
+	info, err := jwtutil.NewMLDSAKeyInfo(testKeyUser, testKeyID, mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("NewMLDSAKeyInfo: %v", err)
 	}
 	ctx := keys.ContextWithKey(context.Background(), info)
 	return ctx, jwtutil.CloneKeyInfoForPublicKey(info)
@@ -863,57 +874,67 @@ func TestCookieSignerReservedClaims(t *testing.T) {
 // JWTSignerConfig.Builder and the conditions under which the corresponding
 // Verifier rejects it.
 func TestConfigTokenLifecycle(t *testing.T) {
-	ctx, pubInfo := newED25519Key(t)
-	sc := signerConfig()
-	signer, err := jwtutil.SignerForKey(ctx, testKeySpec)
-	if err != nil {
-		t.Fatalf("SignerForKey: %v", err)
-	}
-	verifier, err := newTestVerifier(ctx, verifierConfigFor(sc), pubInfo)
-	if err != nil {
-		t.Fatalf("newTestVerifier: %v", err)
-	}
-	sign := func(t *testing.T, tok jwt.Token) []byte {
-		t.Helper()
-		signed, err := signer.Sign(ctx, tok)
-		if err != nil {
-			t.Fatalf("Sign: %v", err)
-		}
-		return signed
-	}
+	for _, tc := range []struct {
+		name   string
+		newKey func(*testing.T) (context.Context, keys.Info)
+	}{
+		{"ed25519", newED25519Key},
+		{"mldsa-65", newMLDSA65Key},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, pubInfo := tc.newKey(t)
+			sc := signerConfig()
+			signer, err := jwtutil.SignerForKey(ctx, testKeySpec)
+			if err != nil {
+				t.Fatalf("SignerForKey: %v", err)
+			}
+			verifier, err := newTestVerifier(ctx, verifierConfigFor(sc), pubInfo)
+			if err != nil {
+				t.Fatalf("newTestVerifier: %v", err)
+			}
+			sign := func(t *testing.T, tok jwt.Token) []byte {
+				t.Helper()
+				signed, err := signer.Sign(ctx, tok)
+				if err != nil {
+					t.Fatalf("Sign: %v", err)
+				}
+				return signed
+			}
 
-	// Builder sets the issuer and audience from the configuration along with
-	// the issued at and expiration claims.
-	before := time.Now()
-	tok, err := sc.Builder(time.Hour).Subject("subject").Claim("role", "reader").Build()
-	if err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	iat, ok := tok.IssuedAt()
-	if !ok || iat.Before(before.Add(-time.Second)) || iat.After(time.Now().Add(time.Second)) {
-		t.Errorf("issued at: got %v (ok=%v), want approximately %v", iat, ok, before)
-	}
-	exp, ok := tok.Expiration()
-	if !ok || exp.Sub(iat) != time.Hour {
-		t.Errorf("expiration: got %v (ok=%v), want an hour after %v", exp, ok, iat)
-	}
+			// Builder sets the issuer and audience from the configuration along with
+			// the issued at and expiration claims.
+			before := time.Now()
+			tok, err := sc.Builder(time.Hour).Subject("subject").Claim("role", "reader").Build()
+			if err != nil {
+				t.Fatalf("Build: %v", err)
+			}
+			iat, ok := tok.IssuedAt()
+			if !ok || iat.Before(before.Add(-time.Second)) || iat.After(time.Now().Add(time.Second)) {
+				t.Errorf("issued at: got %v (ok=%v), want approximately %v", iat, ok, before)
+			}
+			exp, ok := tok.Expiration()
+			if !ok || exp.Sub(iat) != time.Hour {
+				t.Errorf("expiration: got %v (ok=%v), want an hour after %v", exp, ok, iat)
+			}
 
-	signed := sign(t, tok)
-	parsed, err := verifier.ParseAndValidate(ctx, signed)
-	if err != nil {
-		t.Fatalf("ParseAndValidate: %v", err)
-	}
-	if role, err := jwt.Get[string](parsed, "role"); err != nil || role != "reader" {
-		t.Errorf("role claim: got %v, %v, want reader", role, err)
-	}
+			signed := sign(t, tok)
+			parsed, err := verifier.ParseAndValidate(ctx, signed)
+			if err != nil {
+				t.Fatalf("ParseAndValidate: %v", err)
+			}
+			if role, err := jwt.Get[string](parsed, "role"); err != nil || role != "reader" {
+				t.Errorf("role claim: got %v, %v, want reader", role, err)
+			}
 
-	// Additional validators are applied alongside those from the
-	// configuration.
-	if err := verifier.Validate(ctx, parsed, jwt.WithClaimValue("role", "reader")); err != nil {
-		t.Errorf("Validate: %v", err)
-	}
-	if err := verifier.Validate(ctx, parsed, jwt.WithClaimValue("role", "admin")); err == nil {
-		t.Error("Validate: got nil error, want the role check to fail")
+			// Additional validators are applied alongside those from the
+			// configuration.
+			if err := verifier.Validate(ctx, parsed, jwt.WithClaimValue("role", "reader")); err != nil {
+				t.Errorf("Validate: %v", err)
+			}
+			if err := verifier.Validate(ctx, parsed, jwt.WithClaimValue("role", "admin")); err == nil {
+				t.Error("Validate: got nil error, want the role check to fail")
+			}
+		})
 	}
 }
 

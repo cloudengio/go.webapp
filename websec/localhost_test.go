@@ -6,6 +6,7 @@ package websec_test
 
 import (
 	"context"
+	"crypto/mldsa"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -481,9 +482,36 @@ func setupSigner(t *testing.T) jwtutil.Signer {
 	return signer
 }
 
+func setupMLDSASigner(t *testing.T) jwtutil.Signer {
+	t.Helper()
+	ki, err := jwtutil.NewMLDSAKeyInfo("test-user", "test-mldsa-key-id", mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("failed to create ML-DSA key info: %v", err)
+	}
+	signer, err := jwtutil.NewSignerFromKeyInfo(t.Context(), ki)
+	if err != nil {
+		t.Fatalf("failed to create ML-DSA signer: %v", err)
+	}
+	return signer
+}
+
 func TestJWTCookieValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		signer func(*testing.T) jwtutil.Signer
+	}{
+		{"ed25519", setupSigner},
+		{"mldsa-65", setupMLDSASigner},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testJWTCookieValidationWithSigner(t, tc.signer(t))
+		})
+	}
+}
+
+func testJWTCookieValidationWithSigner(t *testing.T, signer jwtutil.Signer) {
+	t.Helper()
 	ctx := t.Context()
-	signer := setupSigner(t)
 	validator := setupValidator(t, signer)
 
 	claimKey := "role"
