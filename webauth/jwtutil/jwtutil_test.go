@@ -6,6 +6,7 @@ package jwtutil_test
 
 import (
 	"context"
+	"crypto/mldsa"
 	"encoding/json"
 	"slices"
 	"testing"
@@ -48,9 +49,30 @@ func newED25519Signer(t *testing.T, id string) jwtutil.Signer {
 	return signer
 }
 
+func newMLDSA65Signer(t *testing.T, id string) jwtutil.Signer {
+	t.Helper()
+	info, err := jwtutil.NewMLDSAKeyInfo("", id, mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("NewMLDSAKeyInfo: %v", err)
+	}
+	signer, err := jwtutil.NewSignerFromKeyInfo(context.Background(), info)
+	if err != nil {
+		t.Fatalf("NewSignerFromKeyInfo: %v", err)
+	}
+	return signer
+}
+
 func TestSignAndVerifyED25519(t *testing.T) {
+	testSignAndVerify(t, newED25519Signer(t, "test-key-001"))
+}
+
+func TestSignAndVerifyMLDSA65(t *testing.T) {
+	testSignAndVerify(t, newMLDSA65Signer(t, "test-mldsa-key-001"))
+}
+
+func testSignAndVerify(t *testing.T, signer jwtutil.Signer) {
+	t.Helper()
 	ctx := t.Context()
-	signer := newED25519Signer(t, "test-key-001")
 	tokenBytes, err := signer.Sign(ctx, newToken(t))
 	if err != nil {
 		t.Fatalf("Sign() failed: %v", err)

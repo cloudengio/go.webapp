@@ -7,6 +7,7 @@ package jwtutil_test
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -69,6 +70,16 @@ func newED25519Key(t *testing.T) (context.Context, keys.Info) {
 	info, err := jwtutil.NewED25519KeyInfo(testKeyUser, testKeyID)
 	if err != nil {
 		t.Fatalf("NewED25519KeyInfo: %v", err)
+	}
+	ctx := keys.ContextWithKey(context.Background(), info)
+	return ctx, jwtutil.CloneKeyInfoForPublicKey(info)
+}
+
+func newMLDSA65Key(t *testing.T) (context.Context, keys.Info) {
+	t.Helper()
+	info, err := jwtutil.NewMLDSAKeyInfo(testKeyUser, testKeyID, mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("NewMLDSAKeyInfo: %v", err)
 	}
 	ctx := keys.ContextWithKey(context.Background(), info)
 	return ctx, jwtutil.CloneKeyInfoForPublicKey(info)
@@ -863,7 +874,22 @@ func TestCookieSignerReservedClaims(t *testing.T) {
 // JWTSignerConfig.Builder and the conditions under which the corresponding
 // Verifier rejects it.
 func TestConfigTokenLifecycle(t *testing.T) {
-	ctx, pubInfo := newED25519Key(t)
+	for _, tc := range []struct {
+		name   string
+		newKey func(*testing.T) (context.Context, keys.Info)
+	}{
+		{"ed25519", newED25519Key},
+		{"mldsa-65", newMLDSA65Key},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testConfigTokenLifecycle(t, tc.newKey)
+		})
+	}
+}
+
+func testConfigTokenLifecycle(t *testing.T, newKey func(*testing.T) (context.Context, keys.Info)) {
+	t.Helper()
+	ctx, pubInfo := newKey(t)
 	sc := signerConfig()
 	signer, err := jwtutil.SignerForKey(ctx, testKeySpec)
 	if err != nil {
