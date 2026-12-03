@@ -22,9 +22,9 @@ import (
 	"cloudeng.io/cmdutil/keys"
 	"cloudeng.io/webapp/cookies"
 	"cloudeng.io/webapp/webauth/jwtutil"
-	"github.com/lestrrat-go/jwx/v3/jwa"
-	"github.com/lestrrat-go/jwx/v3/jwk"
-	"github.com/lestrrat-go/jwx/v3/jwt"
+	"github.com/lestrrat-go/jwx/v4/jwa"
+	"github.com/lestrrat-go/jwx/v4/jwk"
+	"github.com/lestrrat-go/jwx/v4/jwt"
 	"gopkg.in/yaml.v3"
 )
 
@@ -661,8 +661,7 @@ func TestCookieValidator(t *testing.T) {
 	if sub, _ := tok.Subject(); sub != "subject" {
 		t.Errorf("subject: got %v, want subject", sub)
 	}
-	var scope string
-	if err := tok.Get("scope", &scope); err != nil || scope != "admin" {
+	if scope, err := jwt.Get[string](tok, "scope"); err != nil || scope != "admin" {
 		t.Errorf("scope claim: got %v, %v, want admin", scope, err)
 	}
 	// The expiration is derived from the configured cookie duration.
@@ -855,8 +854,7 @@ func TestCookieSignerReservedClaims(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewToken with custom claims: %v", err)
 	}
-	var customVal any
-	if err := tok.Get("custom", &customVal); err != nil || customVal != "value" {
+	if customVal, err := jwt.Get[any](tok, "custom"); err != nil || customVal != "value" {
 		t.Errorf("custom claim: got %v, want value", customVal)
 	}
 }
@@ -905,8 +903,7 @@ func TestConfigTokenLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseAndValidate: %v", err)
 	}
-	var role string
-	if err := parsed.Get("role", &role); err != nil || role != "reader" {
+	if role, err := jwt.Get[string](parsed, "role"); err != nil || role != "reader" {
 		t.Errorf("role claim: got %v, %v, want reader", role, err)
 	}
 
@@ -964,8 +961,7 @@ func TestConfigBuilderAppliesSubjectClaimsDuration(t *testing.T) {
 		t.Errorf("expiration: got %v after issue (ok=%v), want %v", exp.Sub(iat), ok, sc.Duration)
 	}
 	for k, want := range sc.Claims {
-		var got string
-		if err := tok.Get(k, &got); err != nil || got != want {
+		if got, err := jwt.Get[string](tok, k); err != nil || got != want {
 			t.Errorf("claim %q: got %v, %v, want %q", k, got, err, want)
 		}
 	}

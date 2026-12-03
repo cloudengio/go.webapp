@@ -13,8 +13,8 @@ import (
 	"slices"
 
 	"cloudeng.io/cmdutil/keys"
-	"github.com/lestrrat-go/jwx/v3/jwa"
-	"github.com/lestrrat-go/jwx/v3/jwk"
+	"github.com/lestrrat-go/jwx/v4/jwa"
+	"github.com/lestrrat-go/jwx/v4/jwk"
 )
 
 // NewED25519KeyInfo generates an ed25519 key pair and returns it as a keys.Info
@@ -58,7 +58,7 @@ func (e ED25519) Signer(info keys.Info) (Signer, error) {
 		return nil, fmt.Errorf("key %v: expected a base64 encoded ed25519 private key of %v bytes, got %v",
 			info.KeySpec(), ed25519.PrivateKeySize, len(decoded))
 	}
-	jwkKey, err := jwk.Import(ed25519.PrivateKey(decoded))
+	jwkKey, err := jwk.Import[jwk.Key](ed25519.PrivateKey(decoded))
 	if err != nil {
 		return nil, fmt.Errorf("key %v: failed to import JWK: %w", info.KeySpec(), err)
 	}
@@ -111,7 +111,7 @@ func (e ED25519) PublicKey(info keys.Info) (jwk.Key, error) {
 	// jwk.Import stores an ed25519.PublicKey's bytes as given, without cloning
 	// them, unlike the private key path below; pubBytes is cloned above so that cleanup
 	// zeroing decoded on return does not corrupt the imported key.
-	jwkKey, err := jwk.Import(ed25519.PublicKey(pubBytes))
+	jwkKey, err := jwk.Import[jwk.Key](ed25519.PublicKey(pubBytes))
 	if err != nil {
 		return nil, fmt.Errorf("key %v: failed to import JWK: %w", info.KeySpec(), err)
 	}

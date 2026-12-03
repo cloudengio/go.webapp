@@ -15,8 +15,8 @@ import (
 
 	"cloudeng.io/cmdutil/keys"
 	"cloudeng.io/webapp/cookies"
-	"github.com/lestrrat-go/jwx/v3/jwk"
-	"github.com/lestrrat-go/jwx/v3/jwt"
+	"github.com/lestrrat-go/jwx/v4/jwk"
+	"github.com/lestrrat-go/jwx/v4/jwt"
 )
 
 // ErrNoCookie is returned when a request does not carry the cookie named by a

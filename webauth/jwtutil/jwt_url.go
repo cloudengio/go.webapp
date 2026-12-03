@@ -10,7 +10,7 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v3/jwt"
+	"github.com/lestrrat-go/jwx/v4/jwt"
 )
 
 // CreateVerificationToken creates a compact JWT containing the specified
@@ -63,8 +63,9 @@ func VerificationURL(baseURL string, tokenBytes []byte) (string, error) {
 
 // ValidateVerificationToken parses the token via the provided Validator,
 // performs standard JWT claim checks (Issuer, Audience, Expiration), and
-// extracts the specified claim from the validated JWT structure.
-func ValidateVerificationToken(ctx context.Context, v Validator, tokenString string, expectedSubject, expectedIssuer, expectedAudience, claimKey string, claimValue any) error {
+// extracts the specified typed claim from the validated JWT structure.
+func ValidateVerificationToken[T any](ctx context.Context, v Validator, tokenString string, expectedSubject, expectedIssuer, expectedAudience, claimKey string) (T, error) {
+	var zero T
 	validators := []jwt.ValidateOption{
 		jwt.WithSubject(expectedSubject),
 	}
@@ -78,11 +79,12 @@ func ValidateVerificationToken(ctx context.Context, v Validator, tokenString str
 
 	tok, err := v.ParseAndValidate(ctx, []byte(tokenString), validators...)
 	if err != nil {
-		return err
+		return zero, err
 	}
 
-	if err := tok.Get(claimKey, claimValue); err != nil {
-		return fmt.Errorf("invalid or missing %q claim: %w", claimKey, err)
+	val, err := jwt.Get[T](tok, claimKey)
+	if err != nil {
+		return zero, fmt.Errorf("invalid or missing %q claim: %w", claimKey, err)
 	}
-	return nil
+	return val, nil
 }

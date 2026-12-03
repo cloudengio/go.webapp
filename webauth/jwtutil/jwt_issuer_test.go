@@ -15,8 +15,8 @@ import (
 
 	"cloudeng.io/webapp/cookies"
 	"cloudeng.io/webapp/webauth/jwtutil"
-	"github.com/lestrrat-go/jwx/v3/jwk"
-	"github.com/lestrrat-go/jwx/v3/jwt"
+	"github.com/lestrrat-go/jwx/v4/jwk"
+	"github.com/lestrrat-go/jwx/v4/jwt"
 )
 
 func newTestSigner(t *testing.T) jwtutil.Signer {
@@ -92,8 +92,7 @@ func TestJWTIssuerDirectText(t *testing.T) {
 	if len(aud) != 2 || aud[0] != "api" || aud[1] != "web" {
 		t.Errorf("got audience %v, want [api web]", aud)
 	}
-	var role string
-	if err := tok.Get("role", &role); err != nil || role != "admin" {
+	if role, err := jwt.Get[string](tok, "role"); err != nil || role != "admin" {
 		t.Errorf("got role claim %q, want admin (err=%v)", role, err)
 	}
 }
@@ -586,11 +585,10 @@ func TestJWTIssuerClaimsWithOptions(t *testing.T) {
 		t.Fatalf("failed to validate token: %v", err)
 	}
 
-	var org, tier string
-	if err := tok.Get("org", &org); err != nil || org != "cloudeng" {
+	if org, err := jwt.Get[string](tok, "org"); err != nil || org != "cloudeng" {
 		t.Errorf("expected org=cloudeng, got %q (err=%v)", org, err)
 	}
-	if err := tok.Get("tier", &tier); err != nil || tier != "enterprise" {
+	if tier, err := jwt.Get[string](tok, "tier"); err != nil || tier != "enterprise" {
 		t.Errorf("expected tier=enterprise, got %q (err=%v)", tier, err)
 	}
 }

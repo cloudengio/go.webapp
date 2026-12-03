@@ -5,7 +5,7 @@ import cloudeng.io/webapp/webauth/jwtutil
 ```
 
 Package jwtutil provides support for creating and verifying JSON Web Tokens
-(JWTs) managed by the github.com/lestrrat-go/jwx/v3/jwk package. This
+(JWTs) managed by the github.com/lestrrat-go/jwx/v4/jwk package. This
 package provides simplified wrappers around the JWT signing and verification
 process to allow for more convenient usage in web applications.
 
@@ -142,7 +142,7 @@ keyed by their string identifiers.
 
 ### Func ValidateVerificationToken
 ```go
-func ValidateVerificationToken(ctx context.Context, v Validator, tokenString string, expectedSubject, expectedIssuer, expectedAudience, claimKey string, claimValue any) error
+func ValidateVerificationToken[T any](ctx context.Context, v Validator, tokenString string, expectedSubject, expectedIssuer, expectedAudience, claimKey string) (T, error)
 ```
 ValidateVerificationToken parses the token via the provided Validator,
 performs standard JWT claim checks (Issuer, Audience, Expiration), and
