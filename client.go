@@ -57,14 +57,23 @@ func WithDNSServer(addr string) HTTPClientOption {
 	}
 }
 
+// WithTLSPolicy configures the HTTP client to use the specified TLS policy.
+func WithTLSPolicy(policy TLSPolicy) HTTPClientOption {
+	return func(o *httpClientOptions) {
+		o.tlsPolicy = policy
+	}
+}
+
 type httpClientOptions struct {
 	caPEMFile       string
 	caPool          *x509.CertPool
 	tracingOpts     []httptracing.TraceRoundtripOption
 	dnsResolverAddr string
+	tlsPolicy       TLSPolicy
 }
 
 // NewHTTPClient creates a new HTTP client configured according to the specified options.
+// TLSPolicyTransitional is used unless WithTLSPolicy is specified.
 func NewHTTPClient(ctx context.Context, opts ...HTTPClientOption) (*http.Client, error) {
 	options := &httpClientOptions{}
 	for _, opt := range opts {
@@ -72,18 +81,11 @@ func NewHTTPClient(ctx context.Context, opts ...HTTPClientOption) (*http.Client,
 	}
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{
-			// MinVersion is intentionally TLS12, not TLS13: with MinVersion
-			// TLS13, Go's TLS client ignores CipherSuites entirely and only
-			// offers its fixed TLS 1.3 suite list on the wire, so a server
-			// using acme.SupportsECDSA (which inspects the legacy
-			// TLS_ECDHE_ECDSA_* suite IDs in the ClientHello) would
-			// incorrectly conclude this client doesn't support ECDSA
-			// certificates. TLS 1.3 is still negotiated whenever the server
-			// supports it, since
-			//  MaxVersion is left unset.
-			MinVersion:   tls.VersionTLS12,
-			CipherSuites: PreferredCipherSuites,
+			MinVersion: tls.VersionTLS12, // overridden by the policy.
 		}}
+	if err := options.tlsPolicy.applyClient(transport.TLSClientConfig); err != nil {
+		return nil, err
+	}
 	if options.caPool != nil {
 		ctxlog.Logger(ctx).Warn("services.NewHTTPClient: using custom root CA pool")
 		transport.TLSClientConfig.RootCAs = options.caPool

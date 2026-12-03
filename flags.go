@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"slices"
 
 	"cloudeng.io/file"
 )
@@ -18,6 +19,8 @@ import (
 type TLSCertFlags struct {
 	CertFile string `subcmd:"tls-cert,,tls certificate file"`
 	KeyFile  string `subcmd:"tls-key,,tls private key file"`
+
+	TLSPolicy TLSPolicy `subcmd:"tls-policy,transitional,'tls policy, one of transitional or strict, strict requires post-quantum or P-384 key exchange'"`
 }
 
 // Config returns a TLSCertConfig based on the supplied flags.
@@ -30,11 +33,20 @@ func (cl TLSCertFlags) TLSCertConfig() TLSCertConfig {
 type TLSCertConfig struct {
 	CertFile string `yaml:"cert_file,omitempty"`
 	KeyFile  string `yaml:"key_file,omitempty"`
+
+	TLSPolicy TLSPolicy `yaml:"tls_policy,omitempty"`
 }
 
-// TLSConfig returns a tls.Config.
+// TLSConfig returns a tls.Config with TLSPolicy applied to it.
 func (tc TLSCertConfig) TLSConfig() (*tls.Config, error) {
-	return TLSConfigUsingCertFiles(tc.CertFile, tc.KeyFile)
+	cfg, err := TLSConfigUsingCertFiles(tc.CertFile, tc.KeyFile)
+	if err != nil {
+		return nil, err
+	}
+	if err := tc.TLSPolicy.Apply(cfg); err != nil {
+		return nil, err
+	}
+	return cfg, nil
 }
 
 // HTTPServerFlags defines commonly used flags for running an http server.
@@ -79,11 +91,27 @@ var PreferredCipherSuites = []uint16{
 	tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
 }
 
-// PreferredCurves is the list of preferred elliptic curves
-// for tls.Config instances created by this package.
-var PreferredCurves = []tls.CurveID{
+// PreferredCurves is the set of key exchange groups/curves enabled
+// for tls.Config instances created by this package unless TLSPolicyStrict is
+// used. It consists of StrictCurves and, for compatibility with peers that
+// support none of those, the classical 256-bit curves. Note that crypto/tls
+// ignores the order of this list and uses its own preference order, which favors
+// the ML-KEM groups.
+var PreferredCurves = slices.Concat(StrictCurves, []tls.CurveID{
 	tls.X25519,
 	tls.CurveP256,
+})
+
+// StrictCurves is the set of key exchange groups/curves allowed by
+// TLSPolicyStrict. It consists of the post-quantum ML-KEM groups, both hybrid
+// and pure, with P-384 as the only classical fallback. The classical 256-bit
+// curves are excluded other than as a component of a hybrid group.
+var StrictCurves = []tls.CurveID{
+	tls.X25519MLKEM768,
+	tls.SecP256r1MLKEM768,
+	tls.SecP384r1MLKEM1024,
+	tls.MLKEM1024,
+	tls.CurveP384,
 }
 
 // PreferredTLSMinVersion is the preferred minimum TLS version

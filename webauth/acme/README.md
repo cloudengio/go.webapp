@@ -26,9 +26,12 @@ const (
 ```go
 func GetCertificateECDSAOnly(getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)) func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 ```
-GetCertificateECDSAOnly returns a GetCertificate function that wraps the
-provided autocert.Manager's GetCertificate function with a check that the
-client supports ECDSA certificates, returning an error if not.
+GetCertificateECDSAOnly returns a GetCertificate function that wraps
+the provided autocert.Manager's GetCertificate function with a check
+that the client supports ECDSA certificates, returning an error if not.
+The hello passed to getCert is amended, if need be, so that autocert, which
+only recognizes ECDSA support when advertised via TLS 1.2 cipher suites,
+will also select an ECDSA certificate for clients that only support TLS 1.3.
 
 ### Func RefreshMetricStatusValues
 ```go
@@ -49,8 +52,29 @@ with the outcome of the refresh operation as per RefreshMetricStatusValues.
 ```go
 func SupportsECDSA(hello *tls.ClientHelloInfo) bool
 ```
-SupportsECDSA returns true if the client requests supports ECDSA
-certificates Taken from acme/autocert.go
+SupportsECDSA returns true if the client supports the P-256 ECDSA
+certificates issued by autocert. For TLS 1.3 this is determined solely
+by the signature schemes, since TLS 1.3 cipher suites do not specify the
+certificate type and its supported groups apply only to key exchange.
+For earlier versions the test is the same as that used by autocert.
+
+### Func SupportsMLDSA
+```go
+func SupportsMLDSA(hello *tls.ClientHelloInfo) bool
+```
+SupportsMLDSA returns true if the client supports certificates that use
+the post-quantum ML-DSA signature algorithm, with any of the ML-DSA-44,
+ML-DSA-65 or ML-DSA-87 parameter sets. ML-DSA requires TLS 1.3. Note that
+autocert cannot currently obtain ML-DSA certificates.
+
+### Func SupportsMLKEM
+```go
+func SupportsMLKEM(hello *tls.ClientHelloInfo) bool
+```
+SupportsMLKEM returns true if the client supports post-quantum key exchange
+using ML-KEM, either as a hybrid with an elliptic curve or on its own.
+ML-KEM requires TLS 1.3. Key exchange is independent of the type of
+certificate used.
 
 
 
@@ -66,7 +90,14 @@ type AutocertConfig struct {
 	Provider    string        `yaml:"acme_provider"` // ACME service provider URL or 'letsencrypt' or 'letsencrypt-staging'.
 	RenewBefore time.Duration `yaml:"renew_before"`  // How early certificates should be renewed before they expire.
 
-	AllowRSACertificates bool `yaml:"allow_rsa_certificates" doc:"if true, allow RSA certificates to be issued, otherwise only ECDSA certificates will be issued"`
+	AllowRSACertificates bool `yaml:"allow_rsa_certificates" doc:"if true, allow RSA certificates to be issued for clients that do not support ECDSA, otherwise only ECDSA certificates will be issued"`
+
+	TLSPolicy webapp.TLSPolicy `yaml:"tls_policy,omitempty" doc:"tls policy used by Manager.TLSConfig, one of transitional or strict, defaults to transitional"`
+
+	// ClientTLSPolicy is for use, via webapp.WithTLSPolicy, when creating the
+	// HTTP client used to connect to the ACME service. It is validated, but not
+	// otherwise used, by NewAutocertManager, which does not configure an HTTP client.
+	ClientTLSPolicy webapp.TLSPolicy `yaml:"client_tls_policy,omitempty" doc:"tls policy for connecting to the acme service, one of transitional or strict, defaults to transitional"`
 }
 ```
 AutocertConfig represents the configuration required to create an
@@ -176,7 +207,8 @@ func (m *Manager) TLSConfig() *tls.Config
 TLSConfig returns a tls.Config obtained using from the underlying
 autocert.Manager, but with the GetCertificate function replaced with the
 Manager's GetCertificate function, which enforces the AllowRSACertificates
-setting.
+setting. The minimum TLS version and key exchange groups are determined by
+AutocertConfig.TLSPolicy.
 
 
 
@@ -188,6 +220,9 @@ type ServiceFlags struct {
 	RenewBefore time.Duration `subcmd:"acme-renew-before,720h,how early certificates should be renewed before they expire."`
 	Email       string        `subcmd:"acme-email,,email to contact for information on the domain"`
 	UserAgent   string        `subcmd:"acme-user-agent,cloudeng.io/webapp/webauth/acme,'user agent to use when connecting to the acme service'"`
+
+	TLSPolicy       webapp.TLSPolicy `subcmd:"acme-tls-policy,transitional,'tls policy for servers that use certificates obtained from the acme service, one of transitional or strict, strict requires post-quantum or P-384 key exchange'"`
+	ClientTLSPolicy webapp.TLSPolicy `subcmd:"acme-client-tls-policy,transitional,'tls policy for connecting to the acme service, one of transitional or strict, strict requires post-quantum or P-384 key exchange'"`
 }
 ```
 ServiceFlags represents the flags required to configure an ACME client
