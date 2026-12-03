@@ -147,7 +147,7 @@ func init() {
 	for _, s := range mldsaSpecs {
 		spec := s
 		algoRegistry.Register(spec.alg.String(), func(context.Context, ...any) (JWKKey, error) {
-			return MLDSA{alg: spec.alg, params: spec.params}, nil
+			return MLDSA(spec), nil
 		})
 	}
 }
