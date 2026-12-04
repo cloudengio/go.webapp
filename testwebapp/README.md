@@ -489,7 +489,6 @@ type TLSSpec struct {
 	NotAllowedCipherSuites        webapp.CipherSuites        `yaml:"not-allowed-cipher-suites" doc:"names of the cipher suites that the server must not negotiate; see tls.CipherSuites for a list of supported cipher suites. Use 'insecure' to refer to all insecure suites."`
 	SignatureAlgorithms           webapp.SignatureAlgorithms `yaml:"signature-algorithms" doc:"names of the signature algorithms that the certificate must use, e.g. SHA256-RSA; see tlsvalidate.WithAllowedSignatureAlgorithms. Use 'rsa', 'dsa', 'ecdsa', 'ed25519', 'mldsa' or 'rsa-pss' to refer to all algorithms of that type."`
 	NotAllowedSignatureAlgorithms webapp.SignatureAlgorithms `yaml:"not-allowed-signature-algorithms" doc:"names of the signature algorithms that the certificate must not use; see tlsvalidate.WithDeniedSignatureAlgorithms"`
-	// contains filtered or unexported fields
 }
 ```
 TLSSpec represents a specification for a TLS test.

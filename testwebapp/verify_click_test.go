@@ -5,52 +5,27 @@
 package testwebapp_test
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/tls"
 	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"cloudeng.io/webapp/devtest"
+	"cloudeng.io/webapp"
 	"cloudeng.io/webapp/devtest/chromedputil"
 	"cloudeng.io/webapp/testwebapp"
 )
 
 func tlsTestServer(t *testing.T) (srvURL string, cert *x509.Certificate) {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	cfg, err := webapp.TLSConfigUsingSelfSignedCert("")
 	if err != nil {
-		t.Fatalf("generate key: %v", err)
+		t.Fatalf("create self-signed TLS config: %v", err)
 	}
-	tmpDir := t.TempDir()
-	certFile := filepath.Join(tmpDir, "cert.pem")
-	keyFile := filepath.Join(tmpDir, "key.pem")
-	if err := devtest.NewSelfSignedCert(certFile, keyFile, devtest.CertPrivateKey(key)); err != nil {
-		t.Fatalf("create cert: %v", err)
-	}
-	tlsCert, err := tls.LoadX509KeyPair(certFile, keyFile)
-	if err != nil {
-		t.Fatalf("load key pair: %v", err)
-	}
-	pemData, err := os.ReadFile(certFile)
-	if err != nil {
-		t.Fatalf("read cert file: %v", err)
-	}
-	block, _ := pem.Decode(pemData)
-	if block == nil {
-		t.Fatal("decode cert PEM: no block found")
-	}
-	x509Cert, err := x509.ParseCertificate(block.Bytes)
+	x509Cert, err := x509.ParseCertificate(cfg.Certificates[0].Certificate[0])
 	if err != nil {
 		t.Fatalf("parse cert: %v", err)
 	}
@@ -58,7 +33,7 @@ func tlsTestServer(t *testing.T) (srvURL string, cert *x509.Certificate) {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<html><body><h1 id="title">Secure Page</h1></body></html>`)
 	}))
-	srv.TLS = &tls.Config{Certificates: []tls.Certificate{tlsCert}}
+	srv.TLS = cfg
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 	return srv.URL, x509Cert
@@ -110,7 +85,7 @@ func TestWithSuppressedCertErrorsFor(t *testing.T) {
 			t.Fatal("expected failure without suppressed cert errors")
 		}
 		if !errors.Is(err, testwebapp.ErrNavigateUnexpectedError) {
-			t.Errorf("expected ErrNavigateElementNotFound, got: %v", err)
+			t.Errorf("expected ErrNavigateUnexpectedError, got: %v", err)
 		}
 	})
 }

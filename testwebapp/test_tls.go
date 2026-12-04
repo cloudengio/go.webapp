@@ -10,7 +10,6 @@ import (
 	"crypto/x509"
 	goerrors "errors"
 	"fmt"
-	"net/http"
 	"regexp"
 	"time"
 
@@ -20,7 +19,6 @@ import (
 	"cloudeng.io/webapp"
 	"cloudeng.io/webapp/devtest"
 	"cloudeng.io/webapp/tlsvalidate"
-	"gopkg.in/yaml.v3"
 )
 
 // TLSSpec represents a specification for a TLS test.
@@ -50,17 +48,11 @@ type TLSSpec struct {
 	NotAllowedCipherSuites        webapp.CipherSuites        `yaml:"not-allowed-cipher-suites" doc:"names of the cipher suites that the server must not negotiate; see tls.CipherSuites for a list of supported cipher suites. Use 'insecure' to refer to all insecure suites."`
 	SignatureAlgorithms           webapp.SignatureAlgorithms `yaml:"signature-algorithms" doc:"names of the signature algorithms that the certificate must use, e.g. SHA256-RSA; see tlsvalidate.WithAllowedSignatureAlgorithms. Use 'rsa', 'dsa', 'ecdsa', 'ed25519', 'mldsa' or 'rsa-pss' to refer to all algorithms of that type."`
 	NotAllowedSignatureAlgorithms webapp.SignatureAlgorithms `yaml:"not-allowed-signature-algorithms" doc:"names of the signature algorithms that the certificate must not use; see tlsvalidate.WithDeniedSignatureAlgorithms"`
-
-	client *http.Client
 }
 
 // String implements fmt.Stringer, returning the YAML representation of the spec.
 func (s TLSSpec) String() string {
-	out, err := yaml.Marshal(s)
-	if err != nil {
-		return err.Error()
-	}
-	return string(out)
+	return marshalYAMLString(s)
 }
 
 // WithCustomCAPEMFile sets the custom CA PEM file for all specs if
@@ -94,25 +86,8 @@ func NewTLSTest(specs ...TLSSpec) *TLSTest {
 	return &TLSTest{specs: specs}
 }
 
-func (t *TLSTest) configureHTTPClients(ctx context.Context) error {
-	for i, spec := range t.specs {
-		t.specs[i].client = http.DefaultClient
-		if len(spec.CustomCAPEM) > 0 {
-			client, err := webapp.NewHTTPClient(ctx, webapp.WithCustomCAPEMFile(spec.CustomCAPEM))
-			if err != nil {
-				return err
-			}
-			t.specs[i].client = client
-		}
-	}
-	return nil
-}
-
 func (t *TLSTest) Run(ctx context.Context) error {
 	ctxlog.Info(ctx, "tls: starting", "num_specs", len(t.specs))
-	if err := t.configureHTTPClients(ctx); err != nil {
-		return err
-	}
 	var errs errors.M
 	for _, spec := range t.specs {
 		err := t.verify(ctx, spec)

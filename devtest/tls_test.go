@@ -72,6 +72,31 @@ func TestNewSelfSignedCert(t *testing.T) {
 			t.Fatalf("NewSelfSignedCert failed: %v", err)
 		}
 		verifyCert(t, certFile, keyFile, []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+
+		// Compare with reference files to allow for the current umask.
+		for _, tc := range []struct {
+			name string
+			perm os.FileMode
+		}{
+			{certFile, 0o644},
+			{keyFile, 0o600},
+		} {
+			ref := filepath.Join(t.TempDir(), "ref")
+			if err := os.WriteFile(ref, nil, tc.perm); err != nil {
+				t.Fatal(err)
+			}
+			want, err := os.Stat(ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.Stat(tc.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Mode() != want.Mode() {
+				t.Errorf("%v: got mode %v, want %v", tc.name, got.Mode(), want.Mode())
+			}
+		}
 	})
 
 	// Test with a specified ECDSA private key.

@@ -8,13 +8,12 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -22,6 +21,31 @@ import (
 	"cloudeng.io/webapp/testwebapp"
 	"gopkg.in/yaml.v3"
 )
+
+func newSelfSignedTLSServer(t *testing.T, opts ...webapp.SelfSignedOption) (host, port, caFile string, sigAlg x509.SignatureAlgorithm) {
+	t.Helper()
+	caFile = filepath.Join(t.TempDir(), "server.pem")
+	cfg, err := webapp.TLSConfigUsingSelfSignedCert(caFile, opts...)
+	if err != nil {
+		t.Fatalf("TLSConfigUsingSelfSignedCert: %v", err)
+	}
+	leaf, err := x509.ParseCertificate(cfg.Certificates[0].Certificate[0])
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintln(w, "active")
+	}))
+	srv.TLS = cfg
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u.Hostname(), u.Port(), caFile, leaf.SignatureAlgorithm
+}
 
 func TestTLSSpecString(t *testing.T) {
 	spec := testwebapp.TLSSpec{
@@ -62,38 +86,7 @@ func TestWithCustomCAPEMFile(t *testing.T) {
 
 func TestTLSTest(t *testing.T) {
 	ctx := context.Background()
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprintln(w, "active")
-	}))
-	defer ts.Close()
-
-	u, err := url.Parse(ts.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	host := u.Hostname()
-	port := u.Port()
-
-	// Write the server's cert to a file so we can use it as a custom CA.
-	tmpDir := t.TempDir()
-	caFile := filepath.Join(tmpDir, "server.pem")
-	certOut, err := os.Create(caFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := pem.Encode(certOut, &pem.Block{Type: "CERTIFICATE", Bytes: ts.Certificate().Raw}); err != nil {
-		t.Fatal(err)
-	}
-	if err := certOut.Close(); err != nil {
-		t.Fatal(err)
-	}
-	// httptest.NewTLSServer creates a cert that doesn't have the IP/Hostname in it properly for verification
-	// by default unless we do more work, OR we can just trust the cert pool from the client provided by httptest.
-	// However, TLSTest uses its own client creation logic.
-	// For tlsvalidate to work with httptest generated certs, we need to extract the cert.
-
-	// Actually, httptest certs are usually self-signed or signed by a temporary CA.
-	// Let's try to use the raw cert as the root CA.
+	host, port, caFile, _ := newSelfSignedTLSServer(t)
 
 	specs := []testwebapp.TLSSpec{
 		{
@@ -103,20 +96,13 @@ func TestTLSTest(t *testing.T) {
 		},
 	}
 
-	// We need to bypass hostname verification because httptest certs are for "example.com" usually or 127.0.0.1
-	// but tlsvalidate does strict checking.
-	// Wait, httptest.NewTLSServer certs are valid for 127.0.0.1?
-	// Let's check what tlsvalidate does. It uses Go's crypto/tls.
-	// If the cert isn't valid for localhost, this will fail.
-	// httptest certs ARE valid for local IPs mostly.
-
 	tlsTest := testwebapp.NewTLSTest(specs...)
 	if err := tlsTest.Run(ctx); err != nil {
 		t.Fatalf("TLSTest.Run failed: %v", err)
 	}
 
 	// Test failure with wrong CA
-	specs[0].CustomCAPEM = filepath.Join(tmpDir, "nonexistent.pem")
+	specs[0].CustomCAPEM = filepath.Join(t.TempDir(), "nonexistent.pem")
 	tlsTest = testwebapp.NewTLSTest(specs...)
 	if err := tlsTest.Run(ctx); err == nil {
 		t.Fatal("TLSTest.Run expected failure with nonexistent CA file")
@@ -125,33 +111,9 @@ func TestTLSTest(t *testing.T) {
 
 func TestTLSTestSignatureAlgorithms(t *testing.T) {
 	ctx := context.Background()
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprintln(w, "active")
-	}))
-	defer ts.Close()
-
-	u, err := url.Parse(ts.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	host := u.Hostname()
-	port := u.Port()
-
-	if got, want := ts.Certificate().SignatureAlgorithm, x509.SHA256WithRSA; got != want {
-		t.Fatalf("test setup: expected server cert signature algorithm %v, got %v", want, got)
-	}
-
-	tmpDir := t.TempDir()
-	caFile := filepath.Join(tmpDir, "server.pem")
-	certOut, err := os.Create(caFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := pem.Encode(certOut, &pem.Block{Type: "CERTIFICATE", Bytes: ts.Certificate().Raw}); err != nil {
-		t.Fatal(err)
-	}
-	if err := certOut.Close(); err != nil {
-		t.Fatal(err)
+	host, port, caFile, sigAlg := newSelfSignedTLSServer(t, webapp.WithSelfSignedKeyAlgorithm(webapp.SelfSignedKeyRSA2048))
+	if sigAlg != x509.SHA256WithRSA {
+		t.Fatalf("test setup: expected server cert signature algorithm %v, got %v", x509.SHA256WithRSA, sigAlg)
 	}
 
 	// The server's cert signature algorithm is in the allowed set, so the
@@ -173,7 +135,7 @@ func TestTLSTestSignatureAlgorithms(t *testing.T) {
 	// the test should fail.
 	specs[0].SignatureAlgorithms = []x509.SignatureAlgorithm{x509.ECDSAWithSHA256}
 	tlsTest = testwebapp.NewTLSTest(specs...)
-	err = tlsTest.Run(ctx)
+	err := tlsTest.Run(ctx)
 	if err == nil {
 		t.Fatal("TLSTest.Run expected failure for disallowed signature algorithm")
 	}
@@ -184,29 +146,9 @@ func TestTLSTestSignatureAlgorithms(t *testing.T) {
 
 func TestTLSTestNotAllowedSignatureAlgorithms(t *testing.T) {
 	ctx := context.Background()
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprintln(w, "active")
-	}))
-	defer ts.Close()
-
-	u, err := url.Parse(ts.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	host := u.Hostname()
-	port := u.Port()
-
-	tmpDir := t.TempDir()
-	caFile := filepath.Join(tmpDir, "server.pem")
-	certOut, err := os.Create(caFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := pem.Encode(certOut, &pem.Block{Type: "CERTIFICATE", Bytes: ts.Certificate().Raw}); err != nil {
-		t.Fatal(err)
-	}
-	if err := certOut.Close(); err != nil {
-		t.Fatal(err)
+	host, port, caFile, sigAlg := newSelfSignedTLSServer(t)
+	if sigAlg != x509.ECDSAWithSHA256 {
+		t.Fatalf("test setup: expected server cert signature algorithm %v, got %v", x509.ECDSAWithSHA256, sigAlg)
 	}
 
 	// The server's cert signature algorithm is not in the denied set, so the
@@ -216,7 +158,7 @@ func TestTLSTestNotAllowedSignatureAlgorithms(t *testing.T) {
 			Host:                          host,
 			Port:                          port,
 			CustomCAPEM:                   caFile,
-			NotAllowedSignatureAlgorithms: webapp.SignatureAlgorithms{x509.ECDSAWithSHA256},
+			NotAllowedSignatureAlgorithms: webapp.SignatureAlgorithms{x509.SHA256WithRSA},
 		},
 	}
 	tlsTest := testwebapp.NewTLSTest(specs...)
@@ -226,9 +168,9 @@ func TestTLSTestNotAllowedSignatureAlgorithms(t *testing.T) {
 
 	// The server's cert signature algorithm is in the denied set, so the
 	// test should fail.
-	specs[0].NotAllowedSignatureAlgorithms = webapp.SignatureAlgorithms{x509.SHA256WithRSA}
+	specs[0].NotAllowedSignatureAlgorithms = webapp.SignatureAlgorithms{x509.ECDSAWithSHA256}
 	tlsTest = testwebapp.NewTLSTest(specs...)
-	err = tlsTest.Run(ctx)
+	err := tlsTest.Run(ctx)
 	if err == nil {
 		t.Fatal("TLSTest.Run expected failure for denied signature algorithm")
 	}
@@ -252,13 +194,8 @@ func TestCipherSuitesYAML(t *testing.T) {
 		tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
 		tls.TLS_RSA_WITH_AES_128_CBC_SHA,
 	}
-	if len(c) != len(want) {
+	if !slices.Equal(c, want) {
 		t.Fatalf("got %v, want %v", c, want)
-	}
-	for i := range c {
-		if c[i] != want[i] {
-			t.Errorf("got %v, want %v", c, want)
-		}
 	}
 
 	if err := yaml.Unmarshal([]byte("cipher-suites: [not-a-real-ciphersuite]"), &spec); err == nil {
@@ -287,13 +224,8 @@ func TestCipherSuitesYAMLInsecureKeyword(t *testing.T) {
 	for _, cs := range tls.InsecureCipherSuites() {
 		want = append(want, cs.ID)
 	}
-	if len(c) != len(want) {
+	if !slices.Equal(c, want) {
 		t.Fatalf("got %v suites, want %v suites: got %v, want %v", len(c), len(want), c, want)
-	}
-	for i := range c {
-		if c[i] != want[i] {
-			t.Errorf("got %v, want %v", c, want)
-		}
 	}
 
 	// 'insecure' can be mixed with explicitly named suites.
@@ -318,30 +250,7 @@ func TestCipherSuitesYAMLInsecureKeyword(t *testing.T) {
 // the (insecure) denied ciphersuite is never negotiated.
 func TestTLSTestInsecureCipherSuiteName(t *testing.T) {
 	ctx := context.Background()
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprintln(w, "active")
-	}))
-	defer ts.Close()
-
-	u, err := url.Parse(ts.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	host := u.Hostname()
-	port := u.Port()
-
-	tmpDir := t.TempDir()
-	caFile := filepath.Join(tmpDir, "server.pem")
-	certOut, err := os.Create(caFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := pem.Encode(certOut, &pem.Block{Type: "CERTIFICATE", Bytes: ts.Certificate().Raw}); err != nil {
-		t.Fatal(err)
-	}
-	if err := certOut.Close(); err != nil {
-		t.Fatal(err)
-	}
+	host, port, caFile, _ := newSelfSignedTLSServer(t)
 
 	var spec testwebapp.TLSSpec
 	if err := yaml.Unmarshal(fmt.Appendf(nil, `
@@ -370,13 +279,8 @@ func TestSignatureAlgorithmsYAML(t *testing.T) {
 	}
 	s := spec.SignatureAlgorithms
 	want := webapp.SignatureAlgorithms{x509.SHA256WithRSA, x509.ECDSAWithSHA256}
-	if len(s) != len(want) {
+	if !slices.Equal(s, want) {
 		t.Fatalf("got %v, want %v", s, want)
-	}
-	for i := range s {
-		if s[i] != want[i] {
-			t.Errorf("got %v, want %v", s, want)
-		}
 	}
 
 	if err := yaml.Unmarshal([]byte("signature-algorithms: [not-a-real-algorithm]"), &spec); err == nil {
@@ -430,13 +334,8 @@ func TestSignatureAlgorithmsYAMLShortNames(t *testing.T) {
 				t.Fatal(err)
 			}
 			s := spec.SignatureAlgorithms
-			if len(s) != len(tc.want) {
+			if !slices.Equal(s, tc.want) {
 				t.Fatalf("got %v, want %v", s, tc.want)
-			}
-			for i := range s {
-				if s[i] != tc.want[i] {
-					t.Errorf("got %v, want %v", s, tc.want)
-				}
 			}
 		})
 	}
@@ -448,12 +347,7 @@ func TestSignatureAlgorithmsYAMLShortNames(t *testing.T) {
 	}
 	s := spec.SignatureAlgorithms
 	want := webapp.SignatureAlgorithms{x509.PureEd25519, x509.SHA256WithRSA}
-	if len(s) != len(want) {
+	if !slices.Equal(s, want) {
 		t.Fatalf("got %v, want %v", s, want)
-	}
-	for i := range s {
-		if s[i] != want[i] {
-			t.Errorf("got %v, want %v", s, want)
-		}
 	}
 }

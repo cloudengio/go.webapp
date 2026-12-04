@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"cloudeng.io/webapp"
-	"cloudeng.io/webapp/devtest"
 )
 
 type mockFS struct {
@@ -30,17 +29,15 @@ func TestTLSConfigUsingCertFilesFS(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	certFile := filepath.Join(tmpDir, "cert.pem")
-	keyFile := filepath.Join(tmpDir, "key.pem")
 
-	err := devtest.NewSelfSignedCert(certFile, keyFile, devtest.CertDNSHosts("localhost"))
-	if err != nil {
+	if _, err := webapp.LoadOrCreateSelfSignedCert(certFile); err != nil {
 		t.Fatalf("failed to create self signed cert: %v", err)
 	}
 
 	fs := &mockFS{root: tmpDir}
 
 	// Test success using filenames relative to the mockFS root
-	cfg, err := webapp.TLSConfigUsingCertFilesFS(ctx, fs, "cert.pem", "key.pem")
+	cfg, err := webapp.TLSConfigUsingCertFilesFS(ctx, fs, "cert.pem", "cert.pem")
 	if err != nil {
 		t.Fatalf("TLSConfigUsingCertFilesFS failed: %v", err)
 	}
@@ -52,13 +49,13 @@ func TestTLSConfigUsingCertFilesFS(t *testing.T) {
 	}
 
 	// Test missing files
-	_, err = webapp.TLSConfigUsingCertFilesFS(ctx, fs, "missing.pem", "key.pem")
+	_, err = webapp.TLSConfigUsingCertFilesFS(ctx, fs, "missing.pem", "cert.pem")
 	if err == nil {
 		t.Error("expected error for missing cert file")
 	}
 
 	// Test invalid args
-	_, err = webapp.TLSConfigUsingCertFilesFS(ctx, fs, "", "key.pem")
+	_, err = webapp.TLSConfigUsingCertFilesFS(ctx, fs, "", "cert.pem")
 	if err == nil {
 		t.Error("expected error for empty cert file arg")
 	}
@@ -67,15 +64,13 @@ func TestTLSConfigUsingCertFilesFS(t *testing.T) {
 func TestTLSConfigUsingCertFiles(t *testing.T) {
 	tmpDir := t.TempDir()
 	certFile := filepath.Join(tmpDir, "cert.pem")
-	keyFile := filepath.Join(tmpDir, "key.pem")
 
-	err := devtest.NewSelfSignedCert(certFile, keyFile, devtest.CertDNSHosts("localhost"))
-	if err != nil {
+	if _, err := webapp.LoadOrCreateSelfSignedCert(certFile); err != nil {
 		t.Fatalf("failed to create self signed cert: %v", err)
 	}
 
 	// Test success
-	cfg, err := webapp.TLSConfigUsingCertFiles(certFile, keyFile)
+	cfg, err := webapp.TLSConfigUsingCertFiles(certFile, certFile)
 	if err != nil {
 		t.Fatalf("TLSConfigUsingCertFiles failed: %v", err)
 	}
@@ -87,13 +82,13 @@ func TestTLSConfigUsingCertFiles(t *testing.T) {
 	}
 
 	// Test missing files
-	_, err = webapp.TLSConfigUsingCertFiles("missing.pem", keyFile)
+	_, err = webapp.TLSConfigUsingCertFiles("missing.pem", certFile)
 	if err == nil {
 		t.Error("expected error for missing cert file")
 	}
 
 	// Test invalid args
-	_, err = webapp.TLSConfigUsingCertFiles("", keyFile)
+	_, err = webapp.TLSConfigUsingCertFiles("", certFile)
 	if err == nil {
 		t.Error("expected error for empty cert file arg")
 	}

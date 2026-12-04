@@ -117,6 +117,15 @@ func NewJWTIssuerMust(signer Signer, opts ...JWTIssuerOption) http.Handler
 NewJWTIssuerMust creates a new http.Handler that issues JWTs using signer,
 and panics if an error occurs.
 
+### Func NewMLDSAKeyInfo
+```go
+func NewMLDSAKeyInfo(user, id string, params mldsa.Parameters) (keys.Info, error)
+```
+NewMLDSAKeyInfo generates an ML-DSA key pair for the specified parameter
+set (e.g. mldsa.MLDSA65() or mldsa.MLDSA87()) and returns it as a keys.Info
+suitable for JWT signing and verification. The 32-byte private key seed is
+stored as the key's token, with the algorithm and public key in KeyExtra.
+
 ### Func PublicKeyFromKeyInfo
 ```go
 func PublicKeyFromKeyInfo(ctx context.Context, info keys.Info) (jwk.Key, error)
@@ -145,8 +154,8 @@ keyed by their string identifiers.
 func ValidateVerificationToken[T any](ctx context.Context, v Validator, tokenString string, expectedSubject, expectedIssuer, expectedAudience, claimKey string) (T, error)
 ```
 ValidateVerificationToken parses the token via the provided Validator,
-performs standard JWT claim checks (Issuer, Audience, Expiration), and
-extracts the specified claim from the validated JWT structure.
+performs standard JWT claim checks (Issuer, Audience, Expiration),
+and extracts the specified typed claim from the validated JWT structure.
 
 ### Func VerificationURL
 ```go
@@ -632,6 +641,33 @@ the key material into a Signer or public jwk.Key; see NewED25519KeyInfo for
 the sole implementation currently provided by this package. PublicKey holds
 the public half of the key, required by a verification key since it is not
 derived from the token.
+
+
+### Type MLDSA
+```go
+type MLDSA struct {
+	// contains filtered or unexported fields
+}
+```
+MLDSA implements JWKKey for ML-DSA keys created by NewMLDSAKeyInfo.
+
+### Methods
+
+```go
+func (m MLDSA) PublicKey(info keys.Info) (jwk.Key, error)
+```
+PublicKey implements JWKKey by importing the base64-encoded ML-DSA public
+key from info's extra information, or deriving it from the private key seed
+in info's token when PublicKey is empty.
+
+
+```go
+func (m MLDSA) Signer(info keys.Info) (Signer, error)
+```
+Signer implements JWKKey by importing the base64-encoded ML-DSA private key
+seed stored as info's token.
+
+
 
 
 ### Type Signer

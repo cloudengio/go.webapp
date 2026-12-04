@@ -20,7 +20,6 @@ import (
 	"cloudeng.io/cmdutil/flags"
 	"cloudeng.io/logging/ctxlog"
 	"cloudeng.io/webapp"
-	"cloudeng.io/webapp/devtest"
 	"gopkg.in/yaml.v3"
 )
 
@@ -59,10 +58,11 @@ func TestTLSPolicyApply(t *testing.T) {
 
 func TestTLSPolicyConfig(t *testing.T) {
 	dir := t.TempDir()
-	certFile, keyFile := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
-	if err := devtest.NewSelfSignedCert(certFile, keyFile); err != nil {
+	certFile := filepath.Join(dir, "cert.pem")
+	if _, err := webapp.LoadOrCreateSelfSignedCert(certFile); err != nil {
 		t.Fatal(err)
 	}
+	keyFile := certFile
 
 	checkCurves := func(cfg webapp.HTTPServerConfig, want []tls.CurveID) {
 		t.Helper()

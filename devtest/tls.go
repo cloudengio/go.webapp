@@ -7,17 +7,11 @@ package devtest
 import (
 	"context"
 	"crypto"
-	"crypto/ecdsa"
-	"crypto/ed25519"
 	"crypto/mldsa"
-	"crypto/rand"
-	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
-	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -25,6 +19,7 @@ import (
 	"time"
 
 	"cloudeng.io/net/http/httpfs"
+	"cloudeng.io/webapp/internal/selfsigned"
 )
 
 // NewSelfSignedCertUsingMkcert uses mkcert (https://github.com/FiloSottile/mkcert) to
@@ -133,94 +128,29 @@ func NewSelfSignedCert(certFile, keyFile string, options ...SelfSignedOption) er
 	if err := opts.setDefaults(); err != nil {
 		return err
 	}
-	// based on crypto/tls/generate_cert.go
-
-	// ECDSA, ED25519 and RSA subject keys should have the DigitalSignature
-	// KeyUsage bits set in the x509.Certificate template
-	keyUsage := x509.KeyUsageDigitalSignature
-
-	// Only RSA subject keys should have the KeyEncipherment KeyUsage bits set. In
-	// the context of TLS this KeyUsage is particular to RSA key exchange and
-	// authentication.
-	if _, isRSA := opts.key.(*rsa.PrivateKey); isRSA {
-		keyUsage |= x509.KeyUsageKeyEncipherment
+	signer, ok := opts.key.(crypto.Signer)
+	if !ok {
+		return fmt.Errorf("private key %T does not implement crypto.Signer", opts.key)
 	}
-	notBefore := time.Now()
-	notAfter := notBefore.Add(time.Hour * 24 * 5)
-	serialNumberLimit := new(big.Int).Lsh(big.NewInt(1), 128)
-	serialNumber, err := rand.Int(rand.Reader, serialNumberLimit)
-	if err != nil {
-		return fmt.Errorf("failed to generate serial number: %v", err)
-	}
-
-	template := x509.Certificate{
-		SerialNumber: serialNumber,
-		Subject: pkix.Name{
-			Organization: opts.orgs,
-		},
-		NotBefore: notBefore,
-		NotAfter:  notAfter,
-
-		KeyUsage:              keyUsage | x509.KeyUsageCertSign,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-		DNSNames:              opts.dns,
-		IPAddresses:           make([]net.IP, len(opts.ips)),
-	}
+	ips := make([]net.IP, len(opts.ips))
 	for i, ip := range opts.ips {
-		template.IPAddresses[i] = net.ParseIP(ip)
-		if template.IPAddresses[i] == nil {
+		ips[i] = net.ParseIP(ip)
+		if ips[i] == nil {
 			return fmt.Errorf("failed to parse IP address %q", ip)
 		}
 	}
-
-	derBytes, err := x509.CreateCertificate(rand.Reader, &template, &template, publicKey(opts.key), opts.key)
+	now := time.Now()
+	_, certPEM, keyPEM, err := selfsigned.CreateCert(signer, true, opts.dns, ips, opts.orgs, now, now.Add(time.Hour*24*5))
 	if err != nil {
-		return fmt.Errorf("failed to create certificate: %v", err)
+		return err
 	}
-
-	certOut, err := os.Create(certFile)
-	if err != nil {
-		return fmt.Errorf("failed to open %v for writing: %v", certFile, err)
+	if err := os.WriteFile(certFile, certPEM, 0o644); err != nil { //nolint:gosec // certFile is caller-configured.
+		return fmt.Errorf("failed to write certificate %v: %w", certFile, err)
 	}
-	if err := pem.Encode(certOut, &pem.Block{Type: "CERTIFICATE", Bytes: derBytes}); err != nil {
-		return fmt.Errorf("failed to write data to %v: %v", certFile, err)
-	}
-	if err := certOut.Close(); err != nil {
-		return fmt.Errorf("error closing %v: %v", certFile, err)
-	}
-
-	keyOut, err := os.OpenFile(keyFile, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
-	if err != nil {
-		return fmt.Errorf("failed to open %v for writing: %v", keyFile, err)
-	}
-	privBytes, err := x509.MarshalPKCS8PrivateKey(opts.key)
-	if err != nil {
-		return fmt.Errorf("unable to marshal private key: %v", err)
-	}
-	if err := pem.Encode(keyOut, &pem.Block{Type: "PRIVATE KEY", Bytes: privBytes}); err != nil {
-		return fmt.Errorf("failed to write data to %v: %v", keyFile, err)
-	}
-	if err := keyOut.Close(); err != nil {
-		return fmt.Errorf("error closing %v: %v", keyFile, err)
+	if err := os.WriteFile(keyFile, keyPEM, 0o600); err != nil { //nolint:gosec // keyFile is caller-configured.
+		return fmt.Errorf("failed to write private key %v: %w", keyFile, err)
 	}
 	return nil
-}
-
-func publicKey(priv any) any {
-	switch k := priv.(type) {
-	case *rsa.PrivateKey:
-		return &k.PublicKey
-	case *ecdsa.PrivateKey:
-		return &k.PublicKey
-	case ed25519.PrivateKey:
-		return k.Public().(ed25519.PublicKey)
-	case *mldsa.PrivateKey:
-		return k.Public()
-	default:
-		return nil
-	}
 }
 
 func allIPS() []string {

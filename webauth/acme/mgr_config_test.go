@@ -13,6 +13,7 @@ import (
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"flag"
 	"fmt"
 	"io"
@@ -20,7 +21,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -29,7 +29,6 @@ import (
 
 	"cloudeng.io/cmdutil/flags"
 	"cloudeng.io/webapp"
-	"cloudeng.io/webapp/devtest"
 	"cloudeng.io/webapp/webauth/acme"
 	"golang.org/x/crypto/acme/autocert"
 )
@@ -285,23 +284,24 @@ func testGetCertificateTLS13Autocert(t *testing.T, allowRSA bool) {
 
 // cacheCert stores a self signed certificate for host in the cache, in the
 // format used by autocert, and returns the name of a file containing it.
-func cacheCert(t *testing.T, cache autocert.Cache, cacheKey, host string, key crypto.PrivateKey) string {
+func cacheCert(t *testing.T, cache autocert.Cache, cacheKey, host string, key crypto.Signer) string {
 	t.Helper()
-	dir := t.TempDir()
-	certFile, keyFile := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
-	if err := devtest.NewSelfSignedCert(certFile, keyFile,
-		devtest.CertPrivateKey(key), devtest.CertDNSHosts(host)); err != nil {
-		t.Fatal(err)
-	}
-	keyPEM, err := os.ReadFile(keyFile)
+	certFile := filepath.Join(t.TempDir(), "cert.pem")
+	cert, err := webapp.LoadOrCreateSelfSignedCert(certFile,
+		webapp.WithSelfSignedPrivateKey(key), webapp.WithSelfSignedHosts(host))
 	if err != nil {
 		t.Fatal(err)
 	}
-	certPEM, err := os.ReadFile(certFile)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cache.Put(t.Context(), cacheKey, slices.Concat(keyPEM, certPEM)); err != nil {
+	// autocert expects the private key block before the certificate block.
+	entry := slices.Concat(
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}),
+	)
+	if err := cache.Put(t.Context(), cacheKey, entry); err != nil {
 		t.Fatal(err)
 	}
 	return certFile
@@ -548,23 +548,13 @@ func TestManagerTLSConfigWiresGetCertificate(t *testing.T) {
 // TestManagerTLSConfigKeyExchange verifies, using real handshakes, the TLS
 // versions and key exchange groups accepted by the manager's tls.Config.
 func TestManagerTLSConfigKeyExchange(t *testing.T) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
 	dir := t.TempDir()
-	certFile, keyFile := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
-	if err := devtest.NewSelfSignedCert(certFile, keyFile, devtest.CertPrivateKey(key)); err != nil {
-		t.Fatal(err)
-	}
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	cert, err := webapp.LoadOrCreateSelfSignedCert("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	pool, err := devtest.CertPoolForTesting(certFile)
-	if err != nil {
-		t.Fatal(err)
-	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert.Leaf)
 	var serverCfg *tls.Config
 	server := httptest.NewUnstartedServer(http.NotFoundHandler())
 	server.Config.ErrorLog = log.New(io.Discard, "", 0)

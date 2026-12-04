@@ -84,11 +84,7 @@ type NavigationSpec struct {
 
 // String implements fmt.Stringer, returning the YAML representation of the spec.
 func (s NavigationSpec) String() string {
-	out, err := yaml.Marshal(s)
-	if err != nil {
-		return err.Error()
-	}
-	return string(out)
+	return marshalYAMLString(s)
 }
 
 // NavigationTest can be used to validate pages by navigating to a URL,
@@ -186,23 +182,7 @@ func NewNavigationTest(specs []NavigationSpec, opts ...NavigateOption) *Navigati
 // Run executes the NavigationTest specifications. It runs the specs concurrently
 // and uses chromedp via chromedputil to control the browser.
 func (c *NavigationTest) Run(ctx context.Context) error {
-	ctxlog.Info(ctx, "navigation-test: starting", "num_specs", len(c.specs))
-	if len(c.specs) == 0 {
-		return nil
-	}
-	var g errgroup.T
-	for _, spec := range c.specs {
-		g.Go(func() error {
-			err := c.verify(ctx, spec)
-			if err != nil {
-				ctxlog.Error(ctx, "navigation-test", "spec", spec, "success", false, "error", err)
-				return fmt.Errorf("%v: %w", spec, err)
-			}
-			ctxlog.Info(ctx, "navigation-test", "spec", spec, "success", true)
-			return nil
-		})
-	}
-	return g.Wait()
+	return runSpecs(ctx, "navigation-test", c.specs, c.verify)
 }
 
 func (c *NavigationTest) verify(ctx context.Context, spec NavigationSpec) (err error) {
