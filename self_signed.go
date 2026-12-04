@@ -341,7 +341,7 @@ func collectSelfSignedSANs(hosts ...string) (dnsNames []string, ips []net.IP) {
 			}
 			continue
 		}
-		if !slices.Contains(dnsNames, h) {
+		if !slices.ContainsFunc(dnsNames, func(d string) bool { return strings.EqualFold(d, h) }) {
 			dnsNames = append(dnsNames, h)
 		}
 	}

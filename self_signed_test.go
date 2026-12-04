@@ -432,6 +432,8 @@ func TestSelfSignedHosts(t *testing.T) {
 		{"fe80::1%en0", nil, []string{"fe80::1"}},
 		{"[fe80::1%en0]:8443", nil, []string{"fe80::1"}},
 		{"10.0.0.1:80", nil, []string{"10.0.0.1"}},
+		{"LOCALHOST", nil, nil},
+		{"Example.COM", []string{"Example.COM"}, nil},
 	} {
 		t.Run(tc.host, func(t *testing.T) {
 			cacheFile := filepath.Join(t.TempDir(), "cert.pem")
@@ -439,7 +441,7 @@ func TestSelfSignedHosts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			second, err := webapp.LoadOrCreateSelfSignedCert(cacheFile, webapp.WithSelfSignedHosts(tc.host))
+			second, err := webapp.LoadOrCreateSelfSignedCert(cacheFile, webapp.WithSelfSignedHosts(strings.ToLower(tc.host)))
 			if err != nil {
 				t.Fatal(err)
 			}
