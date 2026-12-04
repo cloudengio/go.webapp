@@ -140,11 +140,11 @@ func NewSelfSignedCert(certFile, keyFile string, options ...SelfSignedOption) er
 		}
 	}
 	now := time.Now()
-	_, certPEM, keyPEM, err := selfsigned.CreateCert(signer, opts.dns, ips, opts.orgs, now, now.Add(time.Hour*24*5))
+	_, certPEM, keyPEM, err := selfsigned.CreateCert(signer, true, opts.dns, ips, opts.orgs, now, now.Add(time.Hour*24*5))
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(certFile, certPEM, 0o600); err != nil { //nolint:gosec // certFile is caller-configured.
+	if err := os.WriteFile(certFile, certPEM, 0o644); err != nil { //nolint:gosec // certFile is caller-configured.
 		return fmt.Errorf("failed to write certificate %v: %w", certFile, err)
 	}
 	if err := os.WriteFile(keyFile, keyPEM, 0o600); err != nil { //nolint:gosec // keyFile is caller-configured.

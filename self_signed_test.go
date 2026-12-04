@@ -15,16 +15,21 @@ import (
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"cloudeng.io/webapp"
+	"cloudeng.io/webapp/devtest"
 	"gopkg.in/yaml.v3"
 )
 
@@ -53,7 +58,7 @@ func TestLoadOrCreateSelfSignedCert(t *testing.T) {
 		t.Fatalf("expected ephemeral certs to differ")
 	}
 
-	// File-backed cache reuses the same cert until SANs/algo change, file corrupts, or near expiry.
+	// File-backed cache reuses the same cert until SANs/algo change or near expiry.
 	cacheFile := filepath.Join(t.TempDir(), "nested", "self-signed.pem")
 	first, err := webapp.LoadOrCreateSelfSignedCert(cacheFile, opts...)
 	if err != nil {
@@ -125,17 +130,6 @@ func testSelfSignedCacheRefresh(t *testing.T, cacheFile string, firstDER []byte,
 	}
 	if bytes.Equal(mldsaCert.Certificate[0], refreshed.Certificate[0]) {
 		t.Fatalf("expected regeneration when remaining lifetime < minRemaining")
-	}
-
-	if err := os.WriteFile(cacheFile, []byte("invalid pem"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	repaired, err := webapp.LoadOrCreateSelfSignedCert(cacheFile, opts...)
-	if err != nil {
-		t.Fatalf("LoadOrCreateSelfSignedCert after corruption: %v", err)
-	}
-	if len(repaired.Certificate) != 1 {
-		t.Fatalf("expected regenerated cert after corruption")
 	}
 }
 
@@ -342,5 +336,224 @@ func TestSelfSignedPrivateKeyCachingAndHandshake(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+}
+
+func encodeCertAndKey(t *testing.T, der []byte, key crypto.Signer) []byte {
+	t.Helper()
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return slices.Concat(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}))
+}
+
+// TestSelfSignedCacheNotReplaced verifies that files that were not created
+// as a self-signed certificate cache are never modified.
+func TestSelfSignedCacheNotReplaced(t *testing.T) {
+	rootCert, rootKey := newCert(t, "test-ca", true, nil, nil)
+	leafCert, leafKey := newCert(t, "localhost", false, rootCert, rootKey)
+	_, keyOnly := pem.Decode(encodeCertAndKey(t, leafCert.Raw, leafKey)) // skip the certificate.
+
+	dir := t.TempDir()
+	caFile, caKeyFile := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca-key.pem")
+	if err := devtest.NewSelfSignedCert(caFile, caKeyFile, devtest.CertIPAddresses("127.0.0.1", "::1")); err != nil {
+		t.Fatal(err)
+	}
+	var devtestCA []byte
+	for _, name := range []string{caFile, caKeyFile} {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		devtestCA = append(devtestCA, data...)
+	}
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"ca issued", encodeCertAndKey(t, leafCert.Raw, leafKey)},
+		{"root ca", encodeCertAndKey(t, rootCert.Raw, rootKey)},
+		{"key only", keyOnly},
+		{"ca with the generated hosts", devtestCA},
+		{"not pem", []byte("invalid pem")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cacheFile := filepath.Join(t.TempDir(), "cert.pem")
+			if err := os.WriteFile(cacheFile, tc.data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := webapp.LoadOrCreateSelfSignedCert(cacheFile, webapp.WithSelfSignedHosts("localhost"))
+			if err == nil || !strings.Contains(err.Error(), "refusing to replace") {
+				t.Errorf("missing or unexpected error: %v", err)
+			}
+			got, err := os.ReadFile(cacheFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, tc.data) {
+				t.Error("file was modified")
+			}
+		})
+	}
+
+	// Reading a directory always fails, regardless of the user running the test.
+	if _, err := webapp.LoadOrCreateSelfSignedCert(t.TempDir()); err == nil || !strings.Contains(err.Error(), "failed to read") {
+		t.Errorf("missing or unexpected error: %v", err)
+	}
+
+	// Empty files can be replaced.
+	cacheFile := filepath.Join(t.TempDir(), "empty.pem")
+	if err := os.WriteFile(cacheFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := webapp.LoadOrCreateSelfSignedCert(cacheFile); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tls.LoadX509KeyPair(cacheFile, cacheFile); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestSelfSignedHosts(t *testing.T) {
+	for _, tc := range []struct {
+		host string
+		dns  []string
+		ips  []string
+	}{
+		{":8443", nil, nil},
+		{" ", nil, nil},
+		{"[]", nil, nil},
+		{"[::]:8443", nil, nil},
+		{" a.example.com:8443 ", []string{"a.example.com"}, nil},
+		{"fe80::1%en0", nil, []string{"fe80::1"}},
+		{"[fe80::1%en0]:8443", nil, []string{"fe80::1"}},
+		{"10.0.0.1:80", nil, []string{"10.0.0.1"}},
+	} {
+		t.Run(tc.host, func(t *testing.T) {
+			cacheFile := filepath.Join(t.TempDir(), "cert.pem")
+			first, err := webapp.LoadOrCreateSelfSignedCert(cacheFile, webapp.WithSelfSignedHosts(tc.host))
+			if err != nil {
+				t.Fatal(err)
+			}
+			second, err := webapp.LoadOrCreateSelfSignedCert(cacheFile, webapp.WithSelfSignedHosts(tc.host))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(first.Certificate[0], second.Certificate[0]) {
+				t.Error("expected cached cert to be reused")
+			}
+			if got, want := first.Leaf.DNSNames, append([]string{"localhost"}, tc.dns...); !slices.Equal(got, want) {
+				t.Errorf("got %q, want %q", got, want)
+			}
+			var ips []string
+			for _, ip := range first.Leaf.IPAddresses {
+				ips = append(ips, ip.String())
+			}
+			if got, want := ips, append([]string{"127.0.0.1", "::1"}, tc.ips...); !slices.Equal(got, want) {
+				t.Errorf("got %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestSelfSignedCacheConcurrent(t *testing.T) {
+	cacheFile := filepath.Join(t.TempDir(), "nested", "cert.pem")
+	certs := make([]tls.Certificate, 16)
+	errs := make([]error, len(certs))
+	var wg sync.WaitGroup
+	for i := range certs {
+		wg.Go(func() {
+			certs[i], errs[i] = webapp.LoadOrCreateSelfSignedCert(cacheFile)
+		})
+	}
+	wg.Wait()
+	for i := range certs {
+		if errs[i] != nil {
+			t.Fatal(errs[i])
+		}
+		if !bytes.Equal(certs[i].Certificate[0], certs[0].Certificate[0]) {
+			t.Errorf("%v: callers obtained different certificates", i)
+		}
+	}
+}
+
+func TestSelfSignedValidity(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	const day = 24 * time.Hour
+	for _, tc := range []struct {
+		name                   string
+		validFor, minRemaining time.Duration
+		age                    time.Duration
+		reused                 bool
+	}{
+		{"default", 0, -1, 6*day - time.Second, true},
+		{"default, near expiry", 0, -1, 6 * day, false},
+		{"scaled default", time.Hour, -1, 45*time.Minute - time.Second, true},
+		{"scaled default, near expiry", time.Hour, -1, 45 * time.Minute, false},
+		{"no minimum", time.Hour, 0, time.Hour - time.Second, true},
+		{"no minimum, expired", time.Hour, 0, time.Hour, false},
+		{"explicit minimum", time.Hour, 30 * time.Minute, 29 * time.Minute, true},
+		{"minimum equals lifetime", time.Hour, time.Hour, 0, false},
+		{"minimum exceeds lifetime", time.Hour, day, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cacheFile := filepath.Join(t.TempDir(), "cert.pem")
+			create := func(at time.Time) []byte {
+				cert, err := webapp.LoadOrCreateSelfSignedCert(cacheFile,
+					webapp.WithSelfSignedValidity(tc.validFor, tc.minRemaining),
+					webapp.WithSelfSignedNowFunc(func() time.Time { return at }))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return cert.Certificate[0]
+			}
+			first, second := create(now), create(now.Add(tc.age))
+			if got, want := bytes.Equal(first, second), tc.reused; got != want {
+				t.Errorf("got %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// TestSelfSignedNotCA verifies that the certificate is trusted, but that its
+// private key can't be used to issue certificates for other hosts.
+func TestSelfSignedNotCA(t *testing.T) {
+	cert, err := webapp.LoadOrCreateSelfSignedCert("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cert.Leaf.IsCA || cert.Leaf.KeyUsage&x509.KeyUsageCertSign != 0 {
+		t.Error("certificate is a CA")
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert.Leaf)
+	if _, err := webapp.VerifyCertChain("localhost", []*x509.Certificate{cert.Leaf}, pool); err != nil {
+		t.Error(err)
+	}
+
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		DNSNames:     []string{"other.example.com"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, cert.Leaf, key.Public(), cert.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := webapp.VerifyCertChain("other.example.com", []*x509.Certificate{other}, pool); err == nil {
+		t.Error("certificate for another host was accepted")
 	}
 }

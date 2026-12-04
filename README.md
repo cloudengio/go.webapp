@@ -137,7 +137,15 @@ private key. When cacheFile is non-empty and already contains a valid
 combined PEM certificate and private key matching the requested hosts,
 key algorithm, and remaining lifetime, that certificate is reused without
 regenerating. Otherwise a new certificate is generated and, when cacheFile
-is non-empty, written atomically with mode 0600.
+is non-empty, written atomically with mode 0600. The certificate is not a
+CA and hence its private key cannot be used to sign certificates for other
+hosts.
+
+An existing cacheFile is only replaced if it is empty or contains a
+self-signed certificate as created by this function; an error is returned
+if it cannot be read or contains anything else, including a CA. Creation is
+serialized, within and across processes, using a lock file named cacheFile
+with a .lock suffix, which is not removed.
 
 ### Func LogNonStrictClients
 ```go
@@ -882,8 +890,10 @@ func WithSelfSignedValidity(validFor, minRemaining time.Duration) SelfSignedOpti
 ```
 WithSelfSignedValidity sets the certificate lifetime for newly generated
 certificates and the minimum remaining validity required to reuse a cached
-certificate. Non-positive validFor values retain the 7-day default; negative
-minRemaining values retain the 24-hour default.
+certificate. A non-positive validFor retains the 7-day default. For a
+negative minRemaining, and by default, the smaller of 24 hours and a quarter
+of the certificate lifetime is used. A cached certificate is never reused,
+and hence is always replaced, if minRemaining is not less than its lifetime.
 
 
 
