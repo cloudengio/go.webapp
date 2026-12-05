@@ -6,10 +6,12 @@ package jwtutil_test
 
 import (
 	"context"
+	"crypto/mldsa"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -650,5 +652,85 @@ func TestJWTIssuerReservedClaims(t *testing.T) {
 			}()
 			_ = jwtutil.NewJWTIssuerMust(signer, jwtutil.WithClaims(map[string]any{key: "val"}))
 		})
+	}
+}
+
+func TestJWTIssuerCookieSizeLimit(t *testing.T) {
+	signer := newTestSigner(t)
+
+	// Large claims push an Ed25519 JWT cookie past MaxSafeCookieSize (4096 - 256).
+	for _, tc := range []struct {
+		name string
+		opt  jwtutil.JWTIssuerOption
+	}{
+		{"secure cookie", jwtutil.WithSecureCookie("session_token", cookies.ScopeAndDuration{})},
+		{"insecure cookie", jwtutil.WithInsecureCookie("session_token", cookies.ScopeAndDuration{})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := jwtutil.NewJWTIssuerMust(signer,
+				jwtutil.WithSubject("cookie-user"),
+				jwtutil.WithClaims(map[string]any{"blob": strings.Repeat("a", cookies.MaxSafeCookieSize)}),
+				tc.opt,
+				jwtutil.WithRedirect("/dashboard"),
+			)
+			req := httptest.NewRequest(http.MethodGet, "/login", nil)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+
+			if got, want := w.Code, http.StatusInternalServerError; got != want {
+				t.Fatalf("got status %d, want %d", got, want)
+			}
+			if got := len(w.Header().Values("Set-Cookie")); got != 0 {
+				t.Fatalf("expected no Set-Cookie header on oversized JWT cookie, got %d", got)
+			}
+			if loc := w.Header().Get("Location"); loc != "" {
+				t.Fatalf("expected no redirect on cookie failure, got %q", loc)
+			}
+		})
+	}
+
+	// ML-DSA-44 fits in a cookie, whereas ML-DSA-65 exceeds MaxSafeCookieSize
+	// as a cookie but still succeeds in direct response mode.
+	mldsa44Info, err := jwtutil.NewMLDSAKeyInfo("", "mldsa44-key", mldsa.MLDSA44())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mldsa44Signer, err := jwtutil.NewSignerFromKeyInfo(context.Background(), mldsa44Info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h44 := jwtutil.NewJWTIssuerMust(mldsa44Signer,
+		jwtutil.WithSubject("u"),
+		jwtutil.WithSecureCookie("session_token", cookies.ScopeAndDuration{}),
+	)
+	w44 := httptest.NewRecorder()
+	h44.ServeHTTP(w44, httptest.NewRequest(http.MethodGet, "/login", nil))
+	if w44.Code != http.StatusOK || len(w44.Header().Values("Set-Cookie")) != 1 {
+		t.Fatalf("expected ML-DSA-44 JWT cookie to fit: status=%d cookies=%d", w44.Code, len(w44.Header().Values("Set-Cookie")))
+	}
+
+	mldsa65Info, err := jwtutil.NewMLDSAKeyInfo("", "mldsa65-key", mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mldsa65Signer, err := jwtutil.NewSignerFromKeyInfo(context.Background(), mldsa65Info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h65Cookie := jwtutil.NewJWTIssuerMust(mldsa65Signer,
+		jwtutil.WithSubject("u"),
+		jwtutil.WithSecureCookie("session_token", cookies.ScopeAndDuration{}),
+	)
+	w65Cookie := httptest.NewRecorder()
+	h65Cookie.ServeHTTP(w65Cookie, httptest.NewRequest(http.MethodGet, "/login", nil))
+	if w65Cookie.Code != http.StatusInternalServerError || len(w65Cookie.Header().Values("Set-Cookie")) != 0 {
+		t.Fatalf("expected ML-DSA-65 JWT cookie to be rejected: status=%d cookies=%d", w65Cookie.Code, len(w65Cookie.Header().Values("Set-Cookie")))
+	}
+
+	h65Direct := jwtutil.NewJWTIssuerMust(mldsa65Signer, jwtutil.WithSubject("u"))
+	w65Direct := httptest.NewRecorder()
+	h65Direct.ServeHTTP(w65Direct, httptest.NewRequest(http.MethodGet, "/token", nil))
+	if w65Direct.Code != http.StatusOK || w65Direct.Body.Len() == 0 {
+		t.Fatalf("expected ML-DSA-65 direct token issuance to succeed: status=%d", w65Direct.Code)
 	}
 }

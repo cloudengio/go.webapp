@@ -639,6 +639,57 @@ func TestCookieInsecure(t *testing.T) {
 	}
 }
 
+func TestCookieSignerSizeLimit(t *testing.T) {
+	ctx, _ := newED25519Key(t)
+	csc := cookieSignerConfig()
+	cs, err := csc.NewCookieSigner(ctx, testKeySpec)
+	if err != nil {
+		t.Fatalf("NewCookieSigner: %v", err)
+	}
+
+	// Claims that push the serialized cookie past MaxSafeCookieSize fail across
+	// Cookie, SetCookie, and Issue without writing a Set-Cookie header.
+	tok, err := cs.NewToken("subject", map[string]any{"blob": strings.Repeat("x", cookies.MaxSafeCookieSize)})
+	if err != nil {
+		t.Fatalf("NewToken: %v", err)
+	}
+	if _, err := cs.Cookie(ctx, tok); !errors.Is(err, cookies.ErrCookieTooLarge) {
+		t.Fatalf("Cookie: expected ErrCookieTooLarge, got %v", err)
+	}
+	rec := httptest.NewRecorder()
+	if err := cs.SetCookie(ctx, rec, tok); !errors.Is(err, cookies.ErrCookieTooLarge) {
+		t.Fatalf("SetCookie: expected ErrCookieTooLarge, got %v", err)
+	}
+	if got := len(rec.Header().Values("Set-Cookie")); got != 0 {
+		t.Fatalf("SetCookie wrote %d Set-Cookie headers on error", got)
+	}
+	rec = httptest.NewRecorder()
+	if err := cs.Issue(ctx, rec, "subject", map[string]any{"blob": strings.Repeat("x", cookies.MaxSafeCookieSize)}); !errors.Is(err, cookies.ErrCookieTooLarge) {
+		t.Fatalf("Issue: expected ErrCookieTooLarge, got %v", err)
+	}
+	if got := len(rec.Header().Values("Set-Cookie")); got != 0 {
+		t.Fatalf("Issue wrote %d Set-Cookie headers on error", got)
+	}
+
+	// An ML-DSA-65 signature (~4.4 KiB base64url) exceeds MaxSafeCookieSize.
+	mldsaInfo, err := jwtutil.NewMLDSAKeyInfo(testKeyUser, testKeyID, mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mldsaCtx := keys.ContextWithKey(context.Background(), mldsaInfo)
+	mldsaCS, err := csc.NewCookieSigner(mldsaCtx, testKeySpec)
+	if err != nil {
+		t.Fatalf("NewCookieSigner (ML-DSA-65): %v", err)
+	}
+	rec = httptest.NewRecorder()
+	if err := mldsaCS.Issue(mldsaCtx, rec, "subject", nil); !errors.Is(err, cookies.ErrCookieTooLarge) {
+		t.Fatalf("ML-DSA-65 Issue: expected ErrCookieTooLarge, got %v", err)
+	}
+	if got := len(rec.Header().Values("Set-Cookie")); got != 0 {
+		t.Fatalf("ML-DSA-65 Issue wrote %d Set-Cookie headers on error", got)
+	}
+}
+
 // TestCookieValidator covers validating a cookie issued by a CookieSigner from a
 // request, and requesting its removal.
 func TestCookieValidator(t *testing.T) {

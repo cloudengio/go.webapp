@@ -6,12 +6,16 @@ package passkeys_test
 
 import (
 	"bytes"
+	"crypto/mldsa"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"testing"
 
+	"cloudeng.io/webapp/cookies"
+	"cloudeng.io/webapp/webauth/jwtutil"
 	"cloudeng.io/webapp/webauth/webauthn/passkeys"
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
@@ -254,5 +258,32 @@ func TestHandler_FinishRegistration_MissingCookie(t *testing.T) {
 	}
 	if errResp.Message != "missing registration cookie" {
 		t.Errorf("expected error %q, got %q", "missing registration cookie", errResp.Message)
+	}
+}
+
+func TestJWTCookieLoginManager_CookieSizeLimit(t *testing.T) {
+	info, err := jwtutil.NewMLDSAKeyInfo("u", "k", mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := jwtutil.NewSignerFromKeyInfo(t.Context(), info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lm, err := passkeys.NewJWTCookieLoginManager(signer, "issuer", cookies.ScopeAndDuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := passkeys.NewUser("test@example.com", "Test User")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/login/finish", nil)
+	rec := httptest.NewRecorder()
+	if err := lm.UserAuthenticated(req, rec, user.ID()); !errors.Is(err, cookies.ErrCookieTooLarge) {
+		t.Fatalf("expected ErrCookieTooLarge, got %v", err)
+	}
+	if got := len(rec.Header().Values("Set-Cookie")); got != 0 {
+		t.Fatalf("expected no Set-Cookie header, got %d", got)
 	}
 }
