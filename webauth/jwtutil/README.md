@@ -187,8 +187,10 @@ matching JWTCookieValidatorConfig (see ValidatorConfig).
 ```go
 func (cs *CookieSigner) Cookie(ctx context.Context, token jwt.Token) (*http.Cookie, error)
 ```
-Cookie signs token and returns a cookie containing it that is scoped and
-expires as specified by the configuration.
+Cookie signs token and returns a cookie containing it that is
+scoped and expires as specified by the configuration. It returns
+cookies.ErrCookieTooLarge if the serialized cookie exceeds
+cookies.MaxSafeCookieSize.
 
 
 ```go

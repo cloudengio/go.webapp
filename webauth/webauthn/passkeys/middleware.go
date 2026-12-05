@@ -88,7 +88,10 @@ func (m JWTCookieLoginManager) UserAuthenticated(r *http.Request, rw http.Respon
 		ctxlog.Error(ctx, "failed to sign jwt token: %v", err)
 		return err
 	}
-	m.LoginCookie.Set(rw, m.loginCookie.Cookie(string(tokenString)))
+	if err := m.LoginCookie.SetChecked(rw, m.loginCookie.Cookie(string(tokenString))); err != nil {
+		ctxlog.Error(ctx, "failed to set login cookie", "error", err)
+		return err
+	}
 	return nil
 }
 

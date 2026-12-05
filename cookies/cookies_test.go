@@ -5,8 +5,10 @@
 package cookies_test
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -324,5 +326,99 @@ func TestScopeAndDuration_Cookie(t *testing.T) {
 	// Allow for a small delta for test execution time.
 	if time.Until(cookie.Expires) < sd.Duration-time.Second {
 		t.Errorf("cookie expiration is too soon, got %v, want > %v", time.Until(cookie.Expires), sd.Duration-time.Second)
+	}
+}
+
+func TestCookieSizeChecks(t *testing.T) {
+	if cookies.MaxCookieSize != 4096 || cookies.DefaultCookieSizeMargin != 256 || cookies.MaxSafeCookieSize != 3840 {
+		t.Fatalf("unexpected cookie size constants: max=%d margin=%d safe=%d",
+			cookies.MaxCookieSize, cookies.DefaultCookieSizeMargin, cookies.MaxSafeCookieSize)
+	}
+
+	// Nil and invalid/empty cookie names fail.
+	if err := cookies.CheckSize(nil); err == nil {
+		t.Fatal("expected error for nil cookie")
+	}
+	if err := cookies.CheckSize(&http.Cookie{Value: "abc", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode}); err == nil {
+		t.Fatal("expected error for empty cookie name")
+	}
+	base := &http.Cookie{Name: "c", Value: "v", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode}
+	if err := cookies.CheckSizeWithMargin(base, -1); err == nil {
+		t.Fatal("expected error for negative margin")
+	}
+	if err := cookies.CheckSizeWithMargin(base, cookies.MaxCookieSize); err == nil {
+		t.Fatal("expected error for margin >= MaxCookieSize")
+	}
+
+	// Exact boundary around MaxSafeCookieSize (4096 - 256 = 3840).
+	emptyNamed := (&http.Cookie{Name: "c", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode}).String()
+	atLimit := &http.Cookie{
+		Name:     "c",
+		Value:    strings.Repeat("a", cookies.MaxSafeCookieSize-len(emptyNamed)),
+		Secure:   true,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	}
+	if err := cookies.CheckSize(atLimit); err != nil {
+		t.Fatalf("expected serialized cookie of %d bytes to pass: %v", len(atLimit.String()), err)
+	}
+	overLimit := &http.Cookie{
+		Name:     "c",
+		Value:    strings.Repeat("a", cookies.MaxSafeCookieSize-len(emptyNamed)+1),
+		Secure:   true,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	}
+	if err := cookies.CheckSize(overLimit); !errors.Is(err, cookies.ErrCookieTooLarge) {
+		t.Fatalf("expected ErrCookieTooLarge, got %v", err)
+	}
+
+	// Attributes (Domain, Path, Expires, Secure, HttpOnly, SameSite) count toward serialized size.
+	sd := cookies.ScopeAndDuration{
+		Domain:   "very-long-subdomain.example.com",
+		Path:     "/application/session",
+		Duration: time.Hour,
+	}
+	withAttrs := sd.Cookie(strings.Repeat("x", cookies.MaxSafeCookieSize-50)) //nolint:gosec // G124: ScopeAndDuration.Cookie sets Secure, HttpOnly, and SameSiteStrictMode.
+	withAttrs.Name = "session"
+	if len(withAttrs.Value) >= cookies.MaxSafeCookieSize {
+		t.Fatalf("test setup: value alone should be under MaxSafeCookieSize")
+	}
+	if err := cookies.CheckSize(withAttrs); !errors.Is(err, cookies.ErrCookieTooLarge) {
+		t.Fatalf("expected ErrCookieTooLarge when attributes push serialized size over limit, got %v (serialized=%d)", err, len(withAttrs.String()))
+	}
+}
+
+func TestCookieSetChecked(t *testing.T) {
+	// SetChecked on T and Secure writes valid cookies and rejects oversized ones without writing headers.
+	for _, tc := range []struct {
+		name string
+		set  func(http.ResponseWriter, *http.Cookie) error
+	}{
+		{"T", testCookieName.SetChecked},
+		{"Secure", secureCookieName.SetChecked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.set(httptest.NewRecorder(), nil); err == nil {
+				t.Fatal("expected error for nil cookie")
+			}
+
+			recOK := httptest.NewRecorder()
+			if err := tc.set(recOK, &http.Cookie{Value: "ok", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode}); err != nil {
+				t.Fatalf("expected small cookie to succeed: %v", err)
+			}
+			if got := len(recOK.Header().Values("Set-Cookie")); got != 1 {
+				t.Fatalf("expected 1 Set-Cookie header, got %d", got)
+			}
+
+			recTooBig := httptest.NewRecorder()
+			err := tc.set(recTooBig, &http.Cookie{Value: strings.Repeat("b", cookies.MaxSafeCookieSize), Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+			if !errors.Is(err, cookies.ErrCookieTooLarge) {
+				t.Fatalf("expected ErrCookieTooLarge, got %v", err)
+			}
+			if got := len(recTooBig.Header().Values("Set-Cookie")); got != 0 {
+				t.Fatalf("expected no Set-Cookie header on oversized cookie, got %d", got)
+			}
+		})
 	}
 }

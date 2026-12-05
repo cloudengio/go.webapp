@@ -170,7 +170,11 @@ func (h *Handler) BeginRegistration(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	RegistrationCookie.Set(rw, h.opts.sessionCookie.Cookie(tmpKey))
+	if err := RegistrationCookie.SetChecked(rw, h.opts.sessionCookie.Cookie(tmpKey)); err != nil {
+		logger.Error("failed to set registration cookie", "error", err.Error())
+		jsonapi.WriteErrorMsg(rw, "failed to set registration cookie", http.StatusInternalServerError)
+		return
+	}
 	if err := BeginRegistrationEndpoint.WriteResponse(rw, &creds.Response); err != nil {
 		logger.Error("failed to write response", "error", err.Error())
 		return
@@ -254,7 +258,11 @@ func (h *Handler) BeginDiscoverableAuthentication(rw http.ResponseWriter, _ *htt
 		jsonapi.WriteErrorMsg(rw, "failed to begin authenticating", http.StatusInternalServerError)
 		return
 	}
-	AuthenticationCookie.Set(rw, h.opts.sessionCookie.Cookie(tmpKey))
+	if err := AuthenticationCookie.SetChecked(rw, h.opts.sessionCookie.Cookie(tmpKey)); err != nil {
+		logger.Error("failed to set authentication cookie", "error", err.Error())
+		jsonapi.WriteErrorMsg(rw, "failed to set authentication cookie", http.StatusInternalServerError)
+		return
+	}
 
 	if err := BeginDiscoverableAuthenticationEndpoint.WriteResponse(rw, options); err != nil {
 		logger.Error("failed to write response", "error", err.Error())

@@ -5,9 +5,54 @@
 package cookies
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
 	"time"
 )
+
+const (
+	// MaxCookieSize is the standard 4 KiB browser limit for a serialized cookie.
+	MaxCookieSize = 4096
+	// DefaultCookieSizeMargin is the safety margin subtracted from MaxCookieSize
+	// to avoid browsers silently ignoring cookies near the 4 KiB limit.
+	DefaultCookieSizeMargin = 256
+	// MaxSafeCookieSize is the maximum serialized cookie size allowed by
+	// CheckSize (MaxCookieSize - DefaultCookieSizeMargin).
+	MaxSafeCookieSize = MaxCookieSize - DefaultCookieSizeMargin
+)
+
+// ErrCookieTooLarge is returned when a serialized cookie exceeds the allowed
+// maximum size.
+var ErrCookieTooLarge = errors.New("cookie size exceeds limit")
+
+// CheckSize returns ErrCookieTooLarge if the serialized form of ck (as written in
+// a Set-Cookie header) exceeds MaxSafeCookieSize (4096 - 256 bytes). It also
+// returns an error if ck is nil or has an invalid or empty name.
+func CheckSize(ck *http.Cookie) error {
+	return CheckSizeWithMargin(ck, DefaultCookieSizeMargin)
+}
+
+// CheckSizeWithMargin returns ErrCookieTooLarge if the serialized form of ck
+// exceeds MaxCookieSize - margin. It returns an error if ck is nil, has an
+// invalid or empty name, or if margin is negative or >= MaxCookieSize.
+func CheckSizeWithMargin(ck *http.Cookie, margin int) error {
+	if ck == nil {
+		return errors.New("nil cookie")
+	}
+	if margin < 0 || margin >= MaxCookieSize {
+		return fmt.Errorf("invalid cookie size margin %d", margin)
+	}
+	serialized := ck.String()
+	if serialized == "" {
+		return fmt.Errorf("invalid or empty cookie name %q", ck.Name)
+	}
+	limit := MaxCookieSize - margin
+	if len(serialized) > limit {
+		return fmt.Errorf("%w: cookie %q serialized size %d exceeds %d bytes", ErrCookieTooLarge, ck.Name, len(serialized), limit)
+	}
+	return nil
+}
 
 // T represents a named cookie. It is primarily intended to document
 // and track the use of cookies in a web application.
@@ -30,12 +75,38 @@ func readAndClearCookie(rw http.ResponseWriter, r *http.Request, name string) (s
 	return val, true
 }
 
+func setCookieChecked(rw http.ResponseWriter, ck *http.Cookie) error {
+	if err := CheckSize(ck); err != nil {
+		return err
+	}
+	http.SetCookie(rw, ck)
+	return nil
+}
+
+func prepareSecureCookie(name string, ck *http.Cookie) {
+	ck.Name = name
+	ck.HttpOnly = true
+	ck.Secure = true
+	ck.SameSite = http.SameSiteStrictMode
+}
+
 // Set sets the supplied cookie with the name of the cookie specified
 // in the receiver. It overwrites the Name in ck.
 // All other fields in ck are used as specified.
 func (c T) Set(rw http.ResponseWriter, ck *http.Cookie) { //nolint:gosec // G124: false positive
 	ck.Name = string(c)
 	http.SetCookie(rw, ck)
+}
+
+// SetChecked sets the supplied cookie like Set after verifying its serialized
+// size via CheckSize. If CheckSize returns an error, the cookie is not written
+// to rw.
+func (c T) SetChecked(rw http.ResponseWriter, ck *http.Cookie) error { //nolint:gosec // G124: false positive, T preserves caller-supplied cookie attributes.
+	if ck == nil {
+		return errors.New("nil cookie")
+	}
+	ck.Name = string(c)
+	return setCookieChecked(rw, ck)
 }
 
 // ReadAndClear reads a cookie and requests its removal by setting
@@ -59,11 +130,19 @@ func (c T) Read(r *http.Request) (string, bool) {
 // HttpOnly, Secure and SameSite (true, true, SameSiteStrictMode).
 // All other fields in ck are used as specified.
 func (c Secure) Set(rw http.ResponseWriter, ck *http.Cookie) {
-	ck.Name = string(c)
-	ck.HttpOnly = true
-	ck.Secure = true
-	ck.SameSite = http.SameSiteStrictMode
+	prepareSecureCookie(string(c), ck)
 	http.SetCookie(rw, ck)
+}
+
+// SetChecked sets the supplied cookie securely like Set after verifying its
+// serialized size via CheckSize. If CheckSize returns an error, the cookie is
+// not written to rw.
+func (c Secure) SetChecked(rw http.ResponseWriter, ck *http.Cookie) error {
+	if ck == nil {
+		return errors.New("nil cookie")
+	}
+	prepareSecureCookie(string(c), ck)
+	return setCookieChecked(rw, ck)
 }
 
 // ReadAndClear reads a cookie and requests its removal by setting

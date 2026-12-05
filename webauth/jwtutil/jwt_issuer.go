@@ -268,7 +268,11 @@ func (h *jwtIssuerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	tokenStr := string(tokenBytes)
 
 	if h.opts.cookieName != "" {
-		h.setCookie(w, tokenStr)
+		if err := h.setCookie(w, tokenStr); err != nil {
+			h.opts.logger.ErrorContext(r.Context(), "jwt issuer: failed to set cookie", "error", err)
+			http.Error(w, "failed to issue token", http.StatusInternalServerError)
+			return
+		}
 	}
 
 	if dest := h.getRedirectURL(r); dest != "" {
@@ -319,13 +323,13 @@ func (h *jwtIssuerHandler) createToken(r *http.Request) ([]byte, error) {
 // was left unset, it defaults to the token's own expiration (WithExpiration),
 // so the two coincide unless a caller deliberately configures the cookie to
 // outlive, or expire before, the token itself.
-func (h *jwtIssuerHandler) setCookie(w http.ResponseWriter, tokenStr string) {
+func (h *jwtIssuerHandler) setCookie(w http.ResponseWriter, tokenStr string) error {
 	scope := h.opts.cookieScope.SetDefaults("", "/", h.opts.expiration)
 	ck := scope.Cookie(tokenStr) //nolint:gosec // G124: Secure, HttpOnly and SameSite are set by setNamedCookie according to h.opts.cookieInsecure.
 	if scope.Duration > 0 {
 		ck.MaxAge = int(scope.Duration.Seconds())
 	}
-	setNamedCookie(w, h.opts.cookieName, h.opts.cookieInsecure, ck)
+	return setNamedCookie(w, h.opts.cookieName, h.opts.cookieInsecure, ck)
 }
 
 func (h *jwtIssuerHandler) getRedirectURL(r *http.Request) string {

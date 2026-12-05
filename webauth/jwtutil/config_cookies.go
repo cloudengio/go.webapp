@@ -36,20 +36,33 @@ func isReservedClaim(key string) bool {
 	}
 }
 
-// setNamedCookie sets ck under name, honoring insecure: by default the cookie
-// is set securely (HttpOnly, Secure, SameSiteStrictMode, matching
-// cookies.ScopeAndDuration.Cookie's own defaults); when insecure is true,
-// those attributes are cleared from ck first so that it is sent over plain
-// HTTP too.
-func setNamedCookie(rw http.ResponseWriter, name string, insecure bool, ck *http.Cookie) { //nolint:gosec // G124: insecure is an explicit, documented opt-in.
+func prepareNamedCookie(name string, insecure bool, ck *http.Cookie) {
+	ck.Name = name
 	if insecure {
 		ck.Secure = false
 		ck.HttpOnly = false
 		ck.SameSite = http.SameSiteDefaultMode
-		cookies.T(name).Set(rw, ck)
 		return
 	}
-	cookies.Secure(name).Set(rw, ck)
+	ck.HttpOnly = true
+	ck.Secure = true
+	ck.SameSite = http.SameSiteStrictMode
+}
+
+// setNamedCookie sets ck under name, honoring insecure: by default the cookie
+// is set securely (HttpOnly, Secure, SameSiteStrictMode, matching
+// cookies.ScopeAndDuration.Cookie's own defaults); when insecure is true,
+// those attributes are cleared from ck first so that it is sent over plain
+// HTTP too. It returns cookies.ErrCookieTooLarge if the serialized cookie
+// exceeds cookies.MaxSafeCookieSize.
+func setNamedCookie(rw http.ResponseWriter, name string, insecure bool, ck *http.Cookie) error { //nolint:gosec // G124: insecure is an explicit, documented opt-in.
+	if insecure {
+		ck.Secure = false
+		ck.HttpOnly = false
+		ck.SameSite = http.SameSiteDefaultMode
+		return cookies.T(name).SetChecked(rw, ck)
+	}
+	return cookies.Secure(name).SetChecked(rw, ck)
 }
 
 // readNamedCookie reads the cookie named name from r; insecure only affects
@@ -145,14 +158,14 @@ func (cs *CookieSigner) NewToken(subject string, claims map[string]any) (jwt.Tok
 }
 
 // Cookie signs token and returns a cookie containing it that is scoped and
-// expires as specified by the configuration.
+// expires as specified by the configuration. It returns cookies.ErrCookieTooLarge
+// if the serialized cookie exceeds cookies.MaxSafeCookieSize.
 func (cs *CookieSigner) Cookie(ctx context.Context, token jwt.Token) (*http.Cookie, error) {
 	signed, err := cs.Sign(ctx, token)
 	if err != nil {
 		return nil, err
 	}
 	ck := cs.cfg.Cookie(string(signed)) //nolint:gosec // G124: cookies.ScopeAndDuration.Cookie sets Secure, HttpOnly and SameSiteStrictMode.
-	ck.Name = cs.cfg.Name
 	// The cookie's own lifetime (JWTCookieConfig.Duration, via
 	// ScopeAndDuration) is distinct from, and must be named explicitly to
 	// avoid being shadowed by, the JWT's own validity duration
@@ -160,6 +173,10 @@ func (cs *CookieSigner) Cookie(ctx context.Context, token jwt.Token) (*http.Cook
 	// latter is shallower so it wins any unqualified cs.cfg.Duration.
 	if d := cs.cfg.JWTCookieConfig.Duration; d > 0 {
 		ck.MaxAge = int(d.Seconds())
+	}
+	prepareNamedCookie(cs.cfg.Name, cs.cfg.Insecure, ck)
+	if err := cookies.CheckSize(ck); err != nil {
+		return nil, fmt.Errorf("jwt cookie %q: %w", cs.cfg.Name, err)
 	}
 	return ck, nil
 }
@@ -170,8 +187,7 @@ func (cs *CookieSigner) SetCookie(ctx context.Context, rw http.ResponseWriter, t
 	if err != nil {
 		return err
 	}
-	setNamedCookie(rw, cs.cfg.Name, cs.cfg.Insecure, ck)
-	return nil
+	return setNamedCookie(rw, cs.cfg.Name, cs.cfg.Insecure, ck)
 }
 
 // Issue creates, signs and sets a cookie containing a token for subject and
@@ -268,5 +284,10 @@ func (cv *CookieValidator) ClearCookie(rw http.ResponseWriter) {
 	ck := cv.cfg.Cookie("") //nolint:gosec // G124: the cookie is being deleted.
 	ck.Expires = time.Time{}
 	ck.MaxAge = -1
-	setNamedCookie(rw, cv.cfg.Name, cv.cfg.Insecure, ck)
+	if cv.cfg.Insecure {
+		prepareNamedCookie(cv.cfg.Name, true, ck)
+		cookies.T(cv.cfg.Name).Set(rw, ck)
+		return
+	}
+	cookies.Secure(cv.cfg.Name).Set(rw, ck)
 }
