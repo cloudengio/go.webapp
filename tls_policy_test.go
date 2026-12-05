@@ -59,7 +59,7 @@ func TestTLSPolicyApply(t *testing.T) {
 func TestTLSPolicyConfig(t *testing.T) {
 	dir := t.TempDir()
 	certFile := filepath.Join(dir, "cert.pem")
-	if _, err := webapp.LoadOrCreateSelfSignedCert(certFile); err != nil {
+	if _, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, certFile); err != nil {
 		t.Fatal(err)
 	}
 	keyFile := certFile

@@ -129,23 +129,25 @@ HealthzHandler returns a handler that returns "ok" and a 200 status code.
 
 ### Func LoadOrCreateSelfSignedCert
 ```go
-func LoadOrCreateSelfSignedCert(cacheFile string, opts ...SelfSignedOption) (tls.Certificate, error)
+func LoadOrCreateSelfSignedCert(ctx context.Context, store file.ReadWriteFileFS, cacheName string, opts ...SelfSignedOption) (tls.Certificate, error)
 ```
 LoadOrCreateSelfSignedCert returns a self-signed TLS certificate using the
 configured key algorithm (defaulting to ECDSA P-256) or caller-supplied
-private key. When cacheFile is non-empty and already contains a valid
-combined PEM certificate and private key matching the requested hosts,
-key algorithm, and remaining lifetime, that certificate is reused without
-regenerating. Otherwise a new certificate is generated and, when cacheFile
-is non-empty, written atomically with mode 0600. The certificate is not a
-CA and hence its private key cannot be used to sign certificates for other
-hosts.
+private key. When cacheName is non-empty, store is used to read and
+write the combined PEM certificate and private key; if store is nil, any
+file.ReadWriteFileFS in ctx (via file.ReadWriteFileFSFromContext) is used,
+falling back to localfs.New().
 
-An existing cacheFile is only replaced if it is empty or contains a
-self-signed certificate as created by this function; an error is returned
-if it cannot be read or contains anything else, including a CA. Creation is
-serialized, within and across processes, using a lock file named cacheFile
-with a .lock suffix, which is not removed.
+When the cached entry already contains a valid self-signed certificate
+matching the requested hosts, key algorithm, and remaining lifetime, that
+certificate is reused without regenerating. Otherwise a new certificate is
+generated and, when cacheName is non-empty, written to store with mode 0600.
+The certificate is not a CA and hence its private key cannot be used to sign
+certificates for other hosts.
+
+An existing entry is only replaced if it is empty or contains a self-signed
+certificate as created by this function; an error is returned if it cannot
+be read or contains anything else, including a CA.
 
 ### Func LogNonStrictClients
 ```go
@@ -382,7 +384,7 @@ CertServingCache created with the supplied options.
 
 ### Func TLSConfigUsingSelfSignedCert
 ```go
-func TLSConfigUsingSelfSignedCert(cacheFile string, opts ...SelfSignedOption) (*tls.Config, error)
+func TLSConfigUsingSelfSignedCert(ctx context.Context, store file.ReadWriteFileFS, cacheName string, opts ...SelfSignedOption) (*tls.Config, error)
 ```
 TLSConfigUsingSelfSignedCert returns a *tls.Config using
 LoadOrCreateSelfSignedCert and applies any configured TLSPolicy.

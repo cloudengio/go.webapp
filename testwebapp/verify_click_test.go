@@ -21,7 +21,7 @@ import (
 
 func tlsTestServer(t *testing.T) (srvURL string, cert *x509.Certificate) {
 	t.Helper()
-	cfg, err := webapp.TLSConfigUsingSelfSignedCert("")
+	cfg, err := webapp.TLSConfigUsingSelfSignedCert(t.Context(), nil, "")
 	if err != nil {
 		t.Fatalf("create self-signed TLS config: %v", err)
 	}

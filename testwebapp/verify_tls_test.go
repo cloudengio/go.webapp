@@ -25,7 +25,7 @@ import (
 func newSelfSignedTLSServer(t *testing.T, opts ...webapp.SelfSignedOption) (host, port, caFile string, sigAlg x509.SignatureAlgorithm) {
 	t.Helper()
 	caFile = filepath.Join(t.TempDir(), "server.pem")
-	cfg, err := webapp.TLSConfigUsingSelfSignedCert(caFile, opts...)
+	cfg, err := webapp.TLSConfigUsingSelfSignedCert(t.Context(), nil, caFile, opts...)
 	if err != nil {
 		t.Fatalf("TLSConfigUsingSelfSignedCert: %v", err)
 	}

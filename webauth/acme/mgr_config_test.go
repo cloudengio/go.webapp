@@ -287,7 +287,7 @@ func testGetCertificateTLS13Autocert(t *testing.T, allowRSA bool) {
 func cacheCert(t *testing.T, cache autocert.Cache, cacheKey, host string, key crypto.Signer) string {
 	t.Helper()
 	certFile := filepath.Join(t.TempDir(), "cert.pem")
-	cert, err := webapp.LoadOrCreateSelfSignedCert(certFile,
+	cert, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, certFile,
 		webapp.WithSelfSignedPrivateKey(key), webapp.WithSelfSignedHosts(host))
 	if err != nil {
 		t.Fatal(err)
@@ -549,7 +549,7 @@ func TestManagerTLSConfigWiresGetCertificate(t *testing.T) {
 // versions and key exchange groups accepted by the manager's tls.Config.
 func TestManagerTLSConfigKeyExchange(t *testing.T) {
 	dir := t.TempDir()
-	cert, err := webapp.LoadOrCreateSelfSignedCert("")
+	cert, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
