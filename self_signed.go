@@ -6,6 +6,7 @@ package webapp
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -19,13 +20,13 @@ import (
 	"fmt"
 	"io/fs"
 	"net"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
-	"cloudeng.io/os/lockedfile"
+	"cloudeng.io/file"
+	"cloudeng.io/file/localfs"
 	"cloudeng.io/webapp/internal/selfsigned"
 	"gopkg.in/yaml.v3"
 )
@@ -219,54 +220,49 @@ func defaultSelfSignedOptions(opts ...SelfSignedOption) selfSignedOptions {
 
 // LoadOrCreateSelfSignedCert returns a self-signed TLS certificate using the
 // configured key algorithm (defaulting to ECDSA P-256) or caller-supplied
-// private key. When cacheFile is non-empty and already contains a valid
-// combined PEM certificate and private key matching the requested hosts, key
-// algorithm, and remaining lifetime, that certificate is reused without
-// regenerating. Otherwise a new certificate is generated and, when cacheFile
-// is non-empty, written atomically with mode 0600. The certificate is not a CA
-// and hence its private key cannot be used to sign certificates for other hosts.
+// private key. When cacheName is non-empty, store is used to read and write
+// the combined PEM certificate and private key; if store is nil, any
+// file.ReadWriteFileFS in ctx (via file.ReadWriteFileFSFromContext) is used,
+// falling back to localfs.New().
 //
-// An existing cacheFile is only replaced if it is empty or contains a
-// self-signed certificate as created by this function; an error is returned if
-// it cannot be read or contains anything else, including a CA. Creation is serialized, within
-// and across processes, using a lock file named cacheFile with a .lock suffix,
-// which is not removed.
-func LoadOrCreateSelfSignedCert(cacheFile string, opts ...SelfSignedOption) (tls.Certificate, error) {
-	return loadOrCreateSelfSignedCert(cacheFile, defaultSelfSignedOptions(opts...))
+// When the cached entry already contains a valid self-signed certificate
+// matching the requested hosts, key algorithm, and remaining lifetime, that
+// certificate is reused without regenerating. Otherwise a new certificate is
+// generated and, when cacheName is non-empty, written to store with mode 0600.
+// The certificate is not a CA and hence its private key cannot be used to sign
+// certificates for other hosts.
+//
+// An existing entry is only replaced if it is empty or contains a self-signed
+// certificate as created by this function; an error is returned if it cannot be
+// read or contains anything else, including a CA.
+func LoadOrCreateSelfSignedCert(ctx context.Context, store file.ReadWriteFileFS, cacheName string, opts ...SelfSignedOption) (tls.Certificate, error) {
+	return loadOrCreateSelfSignedCert(ctx, store, cacheName, defaultSelfSignedOptions(opts...))
 }
 
-func loadOrCreateSelfSignedCert(cacheFile string, o selfSignedOptions) (tls.Certificate, error) {
+func resolveSelfSignedStore(ctx context.Context, store file.ReadWriteFileFS) file.ReadWriteFileFS {
+	if store != nil {
+		return store
+	}
+	if s, ok := file.ReadWriteFileFSFromContext(ctx); ok && s != nil {
+		return s
+	}
+	return localfs.New()
+}
+
+func loadOrCreateSelfSignedCert(ctx context.Context, store file.ReadWriteFileFS, cacheName string, o selfSignedOptions) (tls.Certificate, error) {
 	canonAlg, err := o.keyAlg.canonical()
 	if err != nil {
 		return tls.Certificate{}, err
 	}
 	o.keyAlg = canonAlg
 	dnsNames, ips := collectSelfSignedSANs(o.hosts...)
-	if cacheFile == "" {
+	if cacheName == "" {
 		cert, _, err := createSelfSignedCert(o, dnsNames, ips)
 		return cert, err
 	}
 
-	// The cache file is replaced atomically and hence can be read without
-	// holding the lock, which also allows for read-only caches.
-	cacheFile = filepath.Clean(cacheFile)
-	cert, ok, err := loadSelfSignedCert(cacheFile, o, dnsNames, ips)
-	if ok || err != nil {
-		return cert, err
-	}
-
-	dir := filepath.Dir(cacheFile)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return tls.Certificate{}, fmt.Errorf("failed to create self-signed cert cache directory %q: %w", dir, err)
-	}
-	unlock, err := lockedfile.MutexAt(cacheFile + ".lock").Lock()
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("failed to lock self-signed cert cache %q: %w", cacheFile, err)
-	}
-	defer unlock()
-
-	// Another caller may have created the certificate.
-	cert, ok, err = loadSelfSignedCert(cacheFile, o, dnsNames, ips)
+	store = resolveSelfSignedStore(ctx, store)
+	cert, ok, err := loadSelfSignedCert(ctx, store, cacheName, o, dnsNames, ips)
 	if ok || err != nil {
 		return cert, err
 	}
@@ -274,7 +270,7 @@ func loadOrCreateSelfSignedCert(cacheFile string, o selfSignedOptions) (tls.Cert
 	if err != nil {
 		return tls.Certificate{}, err
 	}
-	if err := writeSelfSignedCache(cacheFile, pemData); err != nil {
+	if err := writeSelfSignedCache(ctx, store, cacheName, pemData); err != nil {
 		return tls.Certificate{}, err
 	}
 	return cert, nil
@@ -298,12 +294,12 @@ func createSelfSignedCert(o selfSignedOptions, dnsNames []string, ips []net.IP) 
 
 // TLSConfigUsingSelfSignedCert returns a *tls.Config using
 // LoadOrCreateSelfSignedCert and applies any configured TLSPolicy.
-func TLSConfigUsingSelfSignedCert(cacheFile string, opts ...SelfSignedOption) (*tls.Config, error) {
+func TLSConfigUsingSelfSignedCert(ctx context.Context, store file.ReadWriteFileFS, cacheName string, opts ...SelfSignedOption) (*tls.Config, error) {
 	o := defaultSelfSignedOptions(opts...)
 	if err := o.policy.Validate(); err != nil {
 		return nil, err
 	}
-	cert, err := loadOrCreateSelfSignedCert(cacheFile, o)
+	cert, err := loadOrCreateSelfSignedCert(ctx, store, cacheName, o)
 	if err != nil {
 		return nil, err
 	}
@@ -348,12 +344,25 @@ func collectSelfSignedSANs(hosts ...string) (dnsNames []string, ips []net.IP) {
 	return dnsNames, ips
 }
 
-// loadSelfSignedCert returns the certificate in cacheFile and true if it can be
+func isNotExist(store file.ReadWriteFileFS, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
+	if checker, ok := store.(interface{ IsNotExist(error) bool }); ok {
+		return checker.IsNotExist(err)
+	}
+	return false
+}
+
+// loadSelfSignedCert returns the certificate in cacheName and true if it can be
 // used as is, and false if a new one should be created to replace it.
-// An error is returned if the file must not be replaced.
-func loadSelfSignedCert(cacheFile string, o selfSignedOptions, dnsNames []string, ips []net.IP) (tls.Certificate, bool, error) {
-	data, err := os.ReadFile(cacheFile) //nolint:gosec // cacheFile is caller-configured.
-	if errors.Is(err, fs.ErrNotExist) || (err == nil && len(data) == 0) {
+// An error is returned if the entry must not be replaced.
+func loadSelfSignedCert(ctx context.Context, store file.ReadWriteFileFS, cacheName string, o selfSignedOptions, dnsNames []string, ips []net.IP) (tls.Certificate, bool, error) {
+	data, err := store.ReadFileCtx(ctx, cacheName)
+	if isNotExist(store, err) || (err == nil && len(data) == 0) {
 		return tls.Certificate{}, false, nil
 	}
 	if err != nil {
@@ -361,14 +370,14 @@ func loadSelfSignedCert(cacheFile string, o selfSignedOptions, dnsNames []string
 	}
 	cert, err := tls.X509KeyPair(data, data)
 	if err != nil {
-		return tls.Certificate{}, false, fmt.Errorf("refusing to replace %q, it does not contain a certificate and private key: %w", cacheFile, err)
+		return tls.Certificate{}, false, fmt.Errorf("refusing to replace %q, it does not contain a certificate and private key: %w", cacheName, err)
 	}
 	leaf, err := x509.ParseCertificate(cert.Certificate[0])
 	if err != nil {
-		return tls.Certificate{}, false, fmt.Errorf("refusing to replace %q: %w", cacheFile, err)
+		return tls.Certificate{}, false, fmt.Errorf("refusing to replace %q: %w", cacheName, err)
 	}
 	if len(cert.Certificate) != 1 || !isGeneratedSelfSigned(leaf) {
-		return tls.Certificate{}, false, fmt.Errorf("refusing to replace %q, it does not contain a generated self-signed certificate", cacheFile)
+		return tls.Certificate{}, false, fmt.Errorf("refusing to replace %q, it does not contain a generated self-signed certificate", cacheName)
 	}
 	now := o.now()
 	if now.Before(leaf.NotBefore) || !now.Add(o.minRemaining).Before(leaf.NotAfter) ||
@@ -435,30 +444,19 @@ func coversSANs(leaf *x509.Certificate, dnsNames []string, ips []net.IP) bool {
 	return true
 }
 
-func writeSelfSignedCache(cacheFile string, data []byte) error {
-	dir := filepath.Dir(cacheFile)
-	tmp, err := os.CreateTemp(dir, ".self-signed-*.pem")
-	if err != nil {
-		return fmt.Errorf("failed to create temp self-signed cert file in %q: %w", dir, err)
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName) //nolint:gosec // tmpName was created by os.CreateTemp above.
+func writeSelfSignedCache(ctx context.Context, store file.ReadWriteFileFS, cacheName string, data []byte) error {
+	if ep, ok := store.(interface {
+		EnsurePrefix(context.Context, string, fs.FileMode) error
+	}); ok {
+		if dir := filepath.Dir(cacheName); dir != "" && dir != "." {
+			if err := ep.EnsurePrefix(ctx, dir, 0o700); err != nil {
+				return fmt.Errorf("failed to create self-signed cert cache directory %q: %w", dir, err)
+			}
 		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("failed to write self-signed cert cache %q: %w", cacheFile, err)
 	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("failed to close self-signed cert cache %q: %w", cacheFile, err)
+	if err := store.WriteFileCtx(ctx, cacheName, data, 0o600); err != nil {
+		return fmt.Errorf("failed to write self-signed cert cache %q: %w", cacheName, err)
 	}
-	if err := os.Rename(tmpName, cacheFile); err != nil { //nolint:gosec // cacheFile is caller-configured.
-		return fmt.Errorf("failed to install self-signed cert cache %q: %w", cacheFile, err)
-	}
-	cleanup = false
 	return nil
 }
 

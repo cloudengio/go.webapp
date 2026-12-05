@@ -6,6 +6,7 @@ package webapp_test
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -16,6 +17,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
+	"io/fs"
 	"math/big"
 	"net"
 	"net/http"
@@ -24,10 +27,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
+	"cloudeng.io/file"
 	"cloudeng.io/webapp"
 	"cloudeng.io/webapp/devtest"
 	"gopkg.in/yaml.v3"
@@ -43,11 +46,11 @@ func TestLoadOrCreateSelfSignedCert(t *testing.T) {
 	}
 
 	// Default algorithm is ECDSA P-256 and empty cacheFile is ephemeral.
-	eph1, err := webapp.LoadOrCreateSelfSignedCert("", opts...)
+	eph1, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, "", opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	eph2, err := webapp.LoadOrCreateSelfSignedCert("", opts...)
+	eph2, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, "", opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,11 +63,11 @@ func TestLoadOrCreateSelfSignedCert(t *testing.T) {
 
 	// File-backed cache reuses the same cert until SANs/algo change or near expiry.
 	cacheFile := filepath.Join(t.TempDir(), "nested", "self-signed.pem")
-	first, err := webapp.LoadOrCreateSelfSignedCert(cacheFile, opts...)
+	first, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, cacheFile, opts...)
 	if err != nil {
 		t.Fatalf("LoadOrCreateSelfSignedCert: %v", err)
 	}
-	second, err := webapp.LoadOrCreateSelfSignedCert(cacheFile, opts...)
+	second, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, cacheFile, opts...)
 	if err != nil {
 		t.Fatalf("LoadOrCreateSelfSignedCert (cached): %v", err)
 	}
@@ -91,7 +94,7 @@ func TestLoadOrCreateSelfSignedCert(t *testing.T) {
 
 func testSelfSignedCacheRefresh(t *testing.T, cacheFile string, firstDER []byte, now time.Time, opts []webapp.SelfSignedOption) {
 	t.Helper()
-	expanded, err := webapp.LoadOrCreateSelfSignedCert(cacheFile,
+	expanded, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, cacheFile,
 		append(opts, webapp.WithSelfSignedHosts("extra.local"))...)
 	if err != nil {
 		t.Fatal(err)
@@ -101,7 +104,7 @@ func testSelfSignedCacheRefresh(t *testing.T, cacheFile string, firstDER []byte,
 	}
 
 	// Changing key algorithm triggers regeneration cleanly.
-	mldsaCert, err := webapp.LoadOrCreateSelfSignedCert(cacheFile,
+	mldsaCert, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, cacheFile,
 		append(opts,
 			webapp.WithSelfSignedHosts("extra.local"),
 			webapp.WithSelfSignedKeyAlgorithm(webapp.SelfSignedKeyMLDSA65),
@@ -119,7 +122,7 @@ func testSelfSignedCacheRefresh(t *testing.T, cacheFile string, firstDER []byte,
 
 	// Advancing time within minRemaining triggers regeneration.
 	later := now.Add(6*24*time.Hour + time.Hour)
-	refreshed, err := webapp.LoadOrCreateSelfSignedCert(cacheFile,
+	refreshed, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, cacheFile,
 		webapp.WithSelfSignedHosts("127.0.0.1:8443", "extra.local"),
 		webapp.WithSelfSignedKeyAlgorithm(webapp.SelfSignedKeyMLDSA65),
 		webapp.WithSelfSignedValidity(7*24*time.Hour, 24*time.Hour),
@@ -149,7 +152,7 @@ func TestSelfSignedKeyAlgorithms(t *testing.T) {
 		{webapp.SelfSignedKeyMLDSA87, x509.MLDSA87},
 	} {
 		cacheFile := filepath.Join(t.TempDir(), "cert.pem")
-		cert, err := webapp.LoadOrCreateSelfSignedCert(cacheFile, webapp.WithSelfSignedKeyAlgorithm(tc.alg))
+		cert, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, cacheFile, webapp.WithSelfSignedKeyAlgorithm(tc.alg))
 		if err != nil {
 			t.Fatalf("%q: %v", tc.alg, err)
 		}
@@ -159,7 +162,7 @@ func TestSelfSignedKeyAlgorithms(t *testing.T) {
 		if cert.Leaf.SignatureAlgorithm != tc.wantSig {
 			t.Errorf("%q: signature algorithm = %v, want %v", tc.alg, cert.Leaf.SignatureAlgorithm, tc.wantSig)
 		}
-		cached, err := webapp.LoadOrCreateSelfSignedCert(cacheFile, webapp.WithSelfSignedKeyAlgorithm(tc.alg))
+		cached, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, cacheFile, webapp.WithSelfSignedKeyAlgorithm(tc.alg))
 		if err != nil {
 			t.Fatalf("%q (cached): %v", tc.alg, err)
 		}
@@ -175,7 +178,7 @@ func TestSelfSignedCustomKeysAndErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rsaCert, err := webapp.LoadOrCreateSelfSignedCert("", webapp.WithSelfSignedPrivateKey(rsaKey))
+	rsaCert, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, "", webapp.WithSelfSignedPrivateKey(rsaKey))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +190,7 @@ func TestSelfSignedCustomKeysAndErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := webapp.TLSConfigUsingSelfSignedCert("",
+	cfg, err := webapp.TLSConfigUsingSelfSignedCert(t.Context(), nil, "",
 		webapp.WithSelfSignedPrivateKey(ecKey),
 		webapp.WithSelfSignedTLSPolicy(webapp.TLSPolicyStrict),
 	)
@@ -198,10 +201,10 @@ func TestSelfSignedCustomKeysAndErrors(t *testing.T) {
 		t.Fatalf("unexpected strict TLS config with custom ECDSA key: min=%v curves=%v", cfg.MinVersion, cfg.CurvePreferences)
 	}
 
-	if _, err := webapp.TLSConfigUsingSelfSignedCert("", webapp.WithSelfSignedKeyAlgorithm("bogus")); err == nil {
+	if _, err := webapp.TLSConfigUsingSelfSignedCert(t.Context(), nil, "", webapp.WithSelfSignedKeyAlgorithm("bogus")); err == nil {
 		t.Fatalf("expected error for unknown key algorithm")
 	}
-	if _, err := webapp.TLSConfigUsingSelfSignedCert("", webapp.WithSelfSignedTLSPolicy("invalid")); err == nil {
+	if _, err := webapp.TLSConfigUsingSelfSignedCert(t.Context(), nil, "", webapp.WithSelfSignedTLSPolicy("invalid")); err == nil {
 		t.Fatalf("expected error for invalid TLS policy")
 	}
 }
@@ -271,14 +274,14 @@ func TestSelfSignedPrivateKeyCachingAndHandshake(t *testing.T) {
 	}
 
 	cacheFile := filepath.Join(t.TempDir(), "custom-key.pem")
-	first, err := webapp.LoadOrCreateSelfSignedCert(cacheFile,
+	first, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, cacheFile,
 		webapp.WithSelfSignedPrivateKey(edKey1),
 		webapp.WithSelfSignedHosts("[::1]", ""),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := webapp.LoadOrCreateSelfSignedCert(cacheFile,
+	second, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, cacheFile,
 		webapp.WithSelfSignedPrivateKey(edKey1),
 		webapp.WithSelfSignedHosts("[::1]"),
 	)
@@ -292,7 +295,7 @@ func TestSelfSignedPrivateKeyCachingAndHandshake(t *testing.T) {
 		t.Fatalf("expected IPv6 loopback in SANs: %v", first.Leaf.IPAddresses)
 	}
 
-	third, err := webapp.LoadOrCreateSelfSignedCert(cacheFile,
+	third, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, cacheFile,
 		webapp.WithSelfSignedPrivateKey(mldsaKey),
 	)
 	if err != nil {
@@ -306,7 +309,7 @@ func TestSelfSignedPrivateKeyCachingAndHandshake(t *testing.T) {
 	}
 
 	// Verify TLSConfigUsingSelfSignedCert works in a real TLS handshake.
-	cfg, err := webapp.TLSConfigUsingSelfSignedCert(cacheFile,
+	cfg, err := webapp.TLSConfigUsingSelfSignedCert(t.Context(), nil, cacheFile,
 		webapp.WithSelfSignedPrivateKey(mldsaKey),
 	)
 	if err != nil {
@@ -386,7 +389,7 @@ func TestSelfSignedCacheNotReplaced(t *testing.T) {
 			if err := os.WriteFile(cacheFile, tc.data, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			_, err := webapp.LoadOrCreateSelfSignedCert(cacheFile, webapp.WithSelfSignedHosts("localhost"))
+			_, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, cacheFile, webapp.WithSelfSignedHosts("localhost"))
 			if err == nil || !strings.Contains(err.Error(), "refusing to replace") {
 				t.Errorf("missing or unexpected error: %v", err)
 			}
@@ -401,7 +404,7 @@ func TestSelfSignedCacheNotReplaced(t *testing.T) {
 	}
 
 	// Reading a directory always fails, regardless of the user running the test.
-	if _, err := webapp.LoadOrCreateSelfSignedCert(t.TempDir()); err == nil || !strings.Contains(err.Error(), "failed to read") {
+	if _, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, t.TempDir()); err == nil || !strings.Contains(err.Error(), "failed to read") {
 		t.Errorf("missing or unexpected error: %v", err)
 	}
 
@@ -410,7 +413,7 @@ func TestSelfSignedCacheNotReplaced(t *testing.T) {
 	if err := os.WriteFile(cacheFile, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := webapp.LoadOrCreateSelfSignedCert(cacheFile); err != nil {
+	if _, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, cacheFile); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tls.LoadX509KeyPair(cacheFile, cacheFile); err != nil {
@@ -437,11 +440,11 @@ func TestSelfSignedHosts(t *testing.T) {
 	} {
 		t.Run(tc.host, func(t *testing.T) {
 			cacheFile := filepath.Join(t.TempDir(), "cert.pem")
-			first, err := webapp.LoadOrCreateSelfSignedCert(cacheFile, webapp.WithSelfSignedHosts(tc.host))
+			first, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, cacheFile, webapp.WithSelfSignedHosts(tc.host))
 			if err != nil {
 				t.Fatal(err)
 			}
-			second, err := webapp.LoadOrCreateSelfSignedCert(cacheFile, webapp.WithSelfSignedHosts(strings.ToLower(tc.host)))
+			second, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, cacheFile, webapp.WithSelfSignedHosts(strings.ToLower(tc.host)))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -462,24 +465,90 @@ func TestSelfSignedHosts(t *testing.T) {
 	}
 }
 
-func TestSelfSignedCacheConcurrent(t *testing.T) {
-	cacheFile := filepath.Join(t.TempDir(), "nested", "cert.pem")
-	certs := make([]tls.Certificate, 16)
-	errs := make([]error, len(certs))
-	var wg sync.WaitGroup
-	for i := range certs {
-		wg.Go(func() {
-			certs[i], errs[i] = webapp.LoadOrCreateSelfSignedCert(cacheFile)
-		})
+var errKeychainNotFound = errors.New("keychain item not found")
+
+type memoryKeychainFS struct {
+	items    map[string][]byte
+	modes    map[string]fs.FileMode
+	writeErr error
+}
+
+func newMemoryKeychainFS() *memoryKeychainFS {
+	return &memoryKeychainFS{
+		items: make(map[string][]byte),
+		modes: make(map[string]fs.FileMode),
 	}
-	wg.Wait()
-	for i := range certs {
-		if errs[i] != nil {
-			t.Fatal(errs[i])
-		}
-		if !bytes.Equal(certs[i].Certificate[0], certs[0].Certificate[0]) {
-			t.Errorf("%v: callers obtained different certificates", i)
-		}
+}
+
+func (m *memoryKeychainFS) ReadFile(name string) ([]byte, error) {
+	return m.ReadFileCtx(context.Background(), name)
+}
+
+func (m *memoryKeychainFS) ReadFileCtx(_ context.Context, name string) ([]byte, error) {
+	data, ok := m.items[name]
+	if !ok {
+		return nil, errKeychainNotFound
+	}
+	return slices.Clone(data), nil
+}
+
+func (m *memoryKeychainFS) WriteFile(name string, data []byte, perm fs.FileMode) error {
+	return m.WriteFileCtx(context.Background(), name, data, perm)
+}
+
+func (m *memoryKeychainFS) WriteFileCtx(_ context.Context, name string, data []byte, perm fs.FileMode) error {
+	if m.writeErr != nil {
+		return m.writeErr
+	}
+	m.items[name] = slices.Clone(data)
+	m.modes[name] = perm
+	return nil
+}
+
+func (m *memoryKeychainFS) IsNotExist(err error) bool {
+	return errors.Is(err, errKeychainNotFound)
+}
+
+func TestSelfSignedKeychainStore(t *testing.T) {
+	store := newMemoryKeychainFS()
+	const itemName = "keychain://cloudeng/self-signed-tls"
+
+	// Explicit store creates, writes mode 0600, and reuses the cached cert.
+	first, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), store, itemName,
+		webapp.WithSelfSignedHosts("app.internal"),
+	)
+	if err != nil {
+		t.Fatalf("LoadOrCreateSelfSignedCert (keychain create): %v", err)
+	}
+	if got := store.modes[itemName]; got != 0o600 {
+		t.Fatalf("keychain item mode = %v, want 0600", got)
+	}
+
+	// Passing nil store falls back to file.ReadWriteFileFSFromContext(ctx).
+	ctxWithStore := file.ContextWithReadWriteFileFS(t.Context(), store)
+	second, err := webapp.LoadOrCreateSelfSignedCert(ctxWithStore, nil, itemName,
+		webapp.WithSelfSignedHosts("app.internal"),
+	)
+	if err != nil {
+		t.Fatalf("LoadOrCreateSelfSignedCert (context store): %v", err)
+	}
+	if !bytes.Equal(first.Certificate[0], second.Certificate[0]) {
+		t.Fatal("expected cached keychain certificate to be reused via context store")
+	}
+
+	// Refuses to replace non-self-signed entries in the keychain.
+	store.items["other-secret"] = []byte("secret-value")
+	if _, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), store, "other-secret"); err == nil || !strings.Contains(err.Error(), "refusing to replace") {
+		t.Fatalf("expected refusing-to-replace error, got %v", err)
+	}
+	if !bytes.Equal(store.items["other-secret"], []byte("secret-value")) {
+		t.Fatal("keychain entry was unexpectedly modified")
+	}
+
+	// Propagates store write failures.
+	store.writeErr = errors.New("keychain locked")
+	if _, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), store, "new-item"); err == nil || !strings.Contains(err.Error(), "keychain locked") {
+		t.Fatalf("expected write error, got %v", err)
 	}
 }
 
@@ -505,7 +574,7 @@ func TestSelfSignedValidity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cacheFile := filepath.Join(t.TempDir(), "cert.pem")
 			create := func(at time.Time) []byte {
-				cert, err := webapp.LoadOrCreateSelfSignedCert(cacheFile,
+				cert, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, cacheFile,
 					webapp.WithSelfSignedValidity(tc.validFor, tc.minRemaining),
 					webapp.WithSelfSignedNowFunc(func() time.Time { return at }))
 				if err != nil {
@@ -524,7 +593,7 @@ func TestSelfSignedValidity(t *testing.T) {
 // TestSelfSignedNotCA verifies that the certificate is trusted, but that its
 // private key can't be used to issue certificates for other hosts.
 func TestSelfSignedNotCA(t *testing.T) {
-	cert, err := webapp.LoadOrCreateSelfSignedCert("")
+	cert, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}

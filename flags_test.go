@@ -30,7 +30,7 @@ func TestTLSConfigUsingCertFilesFS(t *testing.T) {
 	tmpDir := t.TempDir()
 	certFile := filepath.Join(tmpDir, "cert.pem")
 
-	if _, err := webapp.LoadOrCreateSelfSignedCert(certFile); err != nil {
+	if _, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, certFile); err != nil {
 		t.Fatalf("failed to create self signed cert: %v", err)
 	}
 
@@ -65,7 +65,7 @@ func TestTLSConfigUsingCertFiles(t *testing.T) {
 	tmpDir := t.TempDir()
 	certFile := filepath.Join(tmpDir, "cert.pem")
 
-	if _, err := webapp.LoadOrCreateSelfSignedCert(certFile); err != nil {
+	if _, err := webapp.LoadOrCreateSelfSignedCert(t.Context(), nil, certFile); err != nil {
 		t.Fatalf("failed to create self signed cert: %v", err)
 	}
 
