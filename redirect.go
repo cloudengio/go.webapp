@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"cloudeng.io/logging/ctxlog"
+	"cloudeng.io/net/netutil"
 )
 
 // RedirectTarget is a function that given an http.Request returns
@@ -79,13 +80,7 @@ func splitHostPort(hostport string) (string, string) {
 	if host, port, err := net.SplitHostPort(hostport); err == nil {
 		return host, port
 	}
-	if len(hostport) == 0 {
-		return "", ""
-	}
-	if hostport[0] == '[' && hostport[len(hostport)-1] == ']' {
-		return hostport[1 : len(hostport)-1], ""
-	}
-	return hostport, ""
+	return netutil.TrimIPv6(hostport), ""
 }
 
 // RedirectToHTTPSPort returns a Redirect that will redirect

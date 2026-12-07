@@ -4,39 +4,40 @@ go 1.27.0
 
 require (
 	cloudeng.io/cicd v0.0.0-20261123235553-076c9b54dc11
-	cloudeng.io/cmdutil v0.0.0-20261123235553-076c9b54dc11
+	cloudeng.io/cmdutil v0.0.0-20261207162947-d9f98b2bf7c9
 	cloudeng.io/errors v0.0.14-0.20260312171538-61fcde6ce278
-	cloudeng.io/file v0.0.0-20261123235553-076c9b54dc11
+	cloudeng.io/file v0.0.0-20261207162947-d9f98b2bf7c9
 	cloudeng.io/io v0.0.0-20261123235553-076c9b54dc11
-	cloudeng.io/logging v0.0.0-20261123235553-076c9b54dc11
-	cloudeng.io/net v0.0.0-20261123235553-076c9b54dc11
+	cloudeng.io/logging v0.0.0-20261207162947-d9f98b2bf7c9
+	cloudeng.io/net v0.0.0-20261207162947-d9f98b2bf7c9
 	cloudeng.io/os v0.0.0-20261123235553-076c9b54dc11
 	cloudeng.io/sync v0.0.12-0.20261112002641-3f0b5fb85a24
 	cloudeng.io/text v0.0.16-0.20260624171915-da98fe9dec2b
 	cloudeng.io/webapi/operations v0.0.0-20261118154010-79baf546cb2a
-	github.com/chromedp/cdproto v0.160.9
-	github.com/chromedp/chromedp v0.24.0
+	github.com/chromedp/cdproto v0.161.2
+	github.com/chromedp/chromedp v0.24.6
 	github.com/gaissmai/bart v0.30.0
 	github.com/go-json-experiment/json v1.27.2
 	github.com/go-webauthn/webauthn v0.18.2
-	github.com/lestrrat-go/jwx/v4 v4.7.1
+	github.com/lestrrat-go/jwx/v4 v4.7.2
 	github.com/stretchr/testify v1.12.1
-	golang.org/x/crypto v0.59.0
+	github.com/things-go/go-socks5 v0.1.4
+	golang.org/x/crypto v0.60.0
 	golang.org/x/net v0.63.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
 require (
-	cloudeng.io/algo v0.0.0-20261123235553-076c9b54dc11 // indirect
-	cloudeng.io/sys v0.0.0-20261123235553-076c9b54dc11 // indirect
-	cloudeng.io/types v0.0.0-20261123235553-076c9b54dc11 // indirect
+	cloudeng.io/algo v0.0.0-20261207162947-d9f98b2bf7c9 // indirect
+	cloudeng.io/sys v0.0.0-20261207162947-d9f98b2bf7c9 // indirect
+	cloudeng.io/types v0.0.0-20261207162947-d9f98b2bf7c9 // indirect
 	github.com/fxamacker/cbor/v2 v2.10.0 // indirect
 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
 	github.com/go-webauthn/x v0.4.1 // indirect
-	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
+	github.com/golang-jwt/jwt/v5 v5.4.0 // indirect
 	github.com/google/go-tpm v0.9.8 // indirect
 	github.com/google/uuid v1.6.0 // indirect
-	github.com/lestrrat-go/dsig v1.4.0 // indirect
+	github.com/lestrrat-go/dsig v1.5.0 // indirect
 	github.com/lestrrat-go/option/v3 v3.0.0-alpha1 // indirect
 	github.com/philhofer/fwd v1.2.1 // indirect
 	github.com/tinylib/msgp v1.6.5 // indirect
