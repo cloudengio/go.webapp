@@ -4,18 +4,7 @@
 
 package webproxy
 
-import (
-	"cloudeng.io/net/http/httpauth"
-	"github.com/things-go/go-socks5"
-)
-
-// HTTPAuthenticator authorizes inbound HTTP or HTTPS CONNECT proxy requests
-// using any authentication scheme (for example Proxy-Authorization Basic,
-// Bearer, Digest, Negotiate/SPNEGO, or TLS peer certificates via r.TLS).
-type HTTPAuthenticator = httpauth.Authenticator
-
-// HTTPAuthenticatorFunc is a function adapter implementing HTTPAuthenticator.
-type HTTPAuthenticatorFunc = httpauth.AuthenticatorFunc
+import "github.com/things-go/go-socks5"
 
 // SOCKS5Authenticator authenticates inbound SOCKS5 connections for any RFC 1928
 // authentication method (for example username/password RFC 1929, GSSAPI, or

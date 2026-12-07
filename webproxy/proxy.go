@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"cloudeng.io/net/http/httpauth"
 	"cloudeng.io/net/netutil"
 	"cloudeng.io/sync/errgroup"
 	"cloudeng.io/webapp"
@@ -33,7 +34,7 @@ type serverOptions struct {
 	dialFunc      DialFunc
 	dialTimeout   time.Duration
 	shutdownGrace time.Duration
-	httpAuth      HTTPAuthenticator
+	httpAuth      httpauth.Authenticator
 	socksAuths    []SOCKS5Authenticator
 	mitm          *MITMConfig
 	metrics       proxyMetrics
@@ -94,7 +95,7 @@ func WithShutdownGrace(d time.Duration) Option {
 
 // WithHTTPAuthenticator configures authentication for the HTTP and HTTPS
 // CONNECT proxy listener using any scheme supported by auth.
-func WithHTTPAuthenticator(auth HTTPAuthenticator) Option {
+func WithHTTPAuthenticator(auth httpauth.Authenticator) Option {
 	return func(o *serverOptions) {
 		o.httpAuth = auth
 	}

@@ -26,13 +26,14 @@ import (
 	"testing"
 	"time"
 
+	"cloudeng.io/net/http/httpauth"
 	"cloudeng.io/webapp"
 	"cloudeng.io/webapp/webproxy"
 	"github.com/things-go/go-socks5"
 )
 
-func basicHTTPAuth(wantUser, wantPass string) webproxy.HTTPAuthenticator {
-	return webproxy.HTTPAuthenticatorFunc(func(w http.ResponseWriter, r *http.Request) (context.Context, error) {
+func basicHTTPAuth(wantUser, wantPass string) httpauth.Authenticator {
+	return httpauth.AuthenticatorFunc(func(w http.ResponseWriter, r *http.Request) (context.Context, error) {
 		hdr := r.Header.Get("Proxy-Authorization")
 		if hdr != "" {
 			tmp := &http.Request{Header: http.Header{"Authorization": []string{hdr}}}
@@ -46,8 +47,8 @@ func basicHTTPAuth(wantUser, wantPass string) webproxy.HTTPAuthenticator {
 	})
 }
 
-func bearerHTTPAuth(wantToken string) webproxy.HTTPAuthenticator {
-	return webproxy.HTTPAuthenticatorFunc(func(w http.ResponseWriter, r *http.Request) (context.Context, error) {
+func bearerHTTPAuth(wantToken string) httpauth.Authenticator {
+	return httpauth.AuthenticatorFunc(func(w http.ResponseWriter, r *http.Request) (context.Context, error) {
 		const prefix = "Bearer "
 		hdr := r.Header.Get("Proxy-Authorization")
 		if strings.HasPrefix(hdr, prefix) && hdr[len(prefix):] == wantToken {

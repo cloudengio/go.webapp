@@ -26,11 +26,11 @@ type httpHandler struct {
 	dialer    *PolicyDialer
 	transport *http.Transport
 	mitm      *mitmManager
-	auth      HTTPAuthenticator
+	auth      httpauth.Authenticator
 	metrics   proxyMetrics
 }
 
-func newHTTPHandler(store *PolicyStore, dialer *PolicyDialer, auth HTTPAuthenticator, mitmCfg *MITMConfig, metrics proxyMetrics) *httpHandler {
+func newHTTPHandler(store *PolicyStore, dialer *PolicyDialer, auth httpauth.Authenticator, mitmCfg *MITMConfig, metrics proxyMetrics) *httpHandler {
 	tr := &http.Transport{
 		DialContext:           dialer.DialContext,
 		Proxy:                 nil, // prevent recursive proxy loops

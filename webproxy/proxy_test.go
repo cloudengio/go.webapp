@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"cloudeng.io/net/http/httpauth"
 	"cloudeng.io/webapp"
 	"cloudeng.io/webapp/webproxy"
 	"github.com/things-go/go-socks5"
@@ -35,8 +36,8 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-func basicHTTPAuth(wantUser, wantPass string) webproxy.HTTPAuthenticator {
-	return webproxy.HTTPAuthenticatorFunc(func(w http.ResponseWriter, r *http.Request) (context.Context, error) {
+func basicHTTPAuth(wantUser, wantPass string) httpauth.Authenticator {
+	return httpauth.AuthenticatorFunc(func(w http.ResponseWriter, r *http.Request) (context.Context, error) {
 		hdr := r.Header.Get("Proxy-Authorization")
 		if hdr != "" {
 			tmp := &http.Request{Header: http.Header{"Authorization": []string{hdr}}}
@@ -50,8 +51,8 @@ func basicHTTPAuth(wantUser, wantPass string) webproxy.HTTPAuthenticator {
 	})
 }
 
-func bearerHTTPAuth(wantToken string) webproxy.HTTPAuthenticator {
-	return webproxy.HTTPAuthenticatorFunc(func(w http.ResponseWriter, r *http.Request) (context.Context, error) {
+func bearerHTTPAuth(wantToken string) httpauth.Authenticator {
+	return httpauth.AuthenticatorFunc(func(w http.ResponseWriter, r *http.Request) (context.Context, error) {
 		const prefix = "Bearer "
 		hdr := r.Header.Get("Proxy-Authorization")
 		if strings.HasPrefix(hdr, prefix) && hdr[len(prefix):] == wantToken {
@@ -673,7 +674,7 @@ func TestHTTPProxyMTLSAuth(t *testing.T) {
 	srv, err := webproxy.NewServer(t.Context(), webproxy.PolicyConfig{
 		AllowAll:        true,
 		AllowPrivateIPs: true,
-	}, webproxy.WithHTTPAuthenticator(webproxy.HTTPAuthenticatorFunc(func(_ http.ResponseWriter, r *http.Request) (context.Context, error) {
+	}, webproxy.WithHTTPAuthenticator(httpauth.AuthenticatorFunc(func(_ http.ResponseWriter, r *http.Request) (context.Context, error) {
 		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
 			return nil, errors.New("missing verified client cert")
 		}

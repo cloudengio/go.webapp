@@ -50,22 +50,6 @@ DialFunc dials a concrete network address (already validated by
 PolicyDialer).
 
 
-### Type HTTPAuthenticator
-```go
-type HTTPAuthenticator = httpauth.Authenticator
-```
-HTTPAuthenticator authorizes inbound HTTP or HTTPS CONNECT proxy requests
-using any authentication scheme (for example Proxy-Authorization Basic,
-Bearer, Digest, Negotiate/SPNEGO, or TLS peer certificates via r.TLS).
-
-
-### Type HTTPAuthenticatorFunc
-```go
-type HTTPAuthenticatorFunc = httpauth.AuthenticatorFunc
-```
-HTTPAuthenticatorFunc is a function adapter implementing HTTPAuthenticator.
-
-
 ### Type LookupFunc
 ```go
 type LookupFunc = netutil.LookupFunc
@@ -121,7 +105,7 @@ WithDialTimeout sets the timeout for DNS resolution and upstream TCP dialing
 
 
 ```go
-func WithHTTPAuthenticator(auth HTTPAuthenticator) Option
+func WithHTTPAuthenticator(auth httpauth.Authenticator) Option
 ```
 WithHTTPAuthenticator configures authentication for the HTTP and HTTPS
 CONNECT proxy listener using any scheme supported by auth.
@@ -473,6 +457,11 @@ socksLn (if non-nil) until ctx is cancelled or a listener fails.
 
 
 
+
+
+
+## Examples
+### [ExamplePolicyConfig_permissions](https://pkg.go.dev/cloudeng.io/webapp/webproxy?tab=doc#example-PolicyConfig_permissions)
 
 
 
