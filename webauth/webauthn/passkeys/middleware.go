@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"time"
 
-	"cloudeng.io/logging/ctxlog"
 	"cloudeng.io/webapp/cookies"
 	"cloudeng.io/webapp/webauth/jwtutil"
 	"github.com/lestrrat-go/jwx/v4/jwk"
@@ -47,11 +46,16 @@ type JWTCookieLoginManager struct {
 
 // NewJWTCookieLoginManager creates a new JWTCookieLoginManager instance. Since
 // signer only signs, the Validator used to verify the tokens it issues (see
-// AuthenticateUser) is built here from its public key.
+// AuthenticateUser) is built here from its public key. It returns an error if
+// signer's signatures are too large for its JWTs to fit in a cookie, see
+// jwtutil.CheckCookieSigner.
 func NewJWTCookieLoginManager(signer jwtutil.Signer, issuer string, cookie cookies.ScopeAndDuration) (JWTCookieLoginManager, error) {
 	pub, err := signer.PublicKey()
 	if err != nil {
 		return JWTCookieLoginManager{}, fmt.Errorf("failed to get signer public key: %w", err)
+	}
+	if err := jwtutil.CheckCookieSigner(signer); err != nil {
+		return JWTCookieLoginManager{}, err
 	}
 	set := jwk.NewSet()
 	if err := set.AddKey(pub); err != nil {
@@ -80,17 +84,14 @@ func (m JWTCookieLoginManager) UserAuthenticated(r *http.Request, rw http.Respon
 		NotBefore(now).
 		Build()
 	if err != nil {
-		ctxlog.Error(ctx, "failed to create jwt token: %v", err)
-		return fmt.Errorf("failed to create token: %v", err)
+		return fmt.Errorf("failed to create token: %w", err)
 	}
-	tokenString, err := m.signer.Sign(r.Context(), token)
+	tokenString, err := m.signer.Sign(ctx, token)
 	if err != nil {
-		ctxlog.Error(ctx, "failed to sign jwt token: %v", err)
-		return err
+		return fmt.Errorf("failed to sign token: %w", err)
 	}
 	if err := m.LoginCookie.SetChecked(rw, m.loginCookie.Cookie(string(tokenString))); err != nil {
-		ctxlog.Error(ctx, "failed to set login cookie", "error", err)
-		return err
+		return fmt.Errorf("failed to set login cookie: %w", err)
 	}
 	return nil
 }
