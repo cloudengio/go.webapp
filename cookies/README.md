@@ -9,7 +9,11 @@ import cloudeng.io/webapp/cookies
 ### MaxCookieSize, DefaultCookieSizeMargin, MaxSafeCookieSize
 ```go
 const (
-	// MaxCookieSize is the standard 4 KiB browser limit for a serialized cookie.
+	// MaxCookieSize is the 4 KiB per-cookie size that RFC 6265 (section 6.1)
+	// requires browsers to support, measured over the cookie's name, value and
+	// attributes. Some browsers apply their limit to the name and value only,
+	// so checking the whole serialized cookie against it is deliberately
+	// conservative.
 	MaxCookieSize = 4096
 	// DefaultCookieSizeMargin is the safety margin subtracted from MaxCookieSize
 	// to avoid browsers silently ignoring cookies near the 4 KiB limit.
@@ -118,7 +122,8 @@ func (c Secure) SetChecked(rw http.ResponseWriter, ck *http.Cookie) error
 ```
 SetChecked sets the supplied cookie securely like Set after verifying its
 serialized size via CheckSize. If CheckSize returns an error, the cookie is
-not written to rw.
+not written to rw, but ck's Name, HttpOnly, Secure and SameSite fields have
+still been overwritten.
 
 
 
@@ -159,7 +164,7 @@ func (c T) SetChecked(rw http.ResponseWriter, ck *http.Cookie) error
 ```
 SetChecked sets the supplied cookie like Set after verifying its serialized
 size via CheckSize. If CheckSize returns an error, the cookie is not written
-to rw.
+to rw, but ck's Name has still been overwritten.
 
 
 

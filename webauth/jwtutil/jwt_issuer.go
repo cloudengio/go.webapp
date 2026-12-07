@@ -210,7 +210,9 @@ func JWTIssuerMust(signer Signer, opts ...JWTIssuerOption) http.Handler {
 // NewJWTIssuer creates a new http.Handler that issues JWTs using signer according
 // to the configured options. It returns an error if signer is nil, if more than
 // one cookie option is specified, or if any custom claims match reserved standard
-// JWT claims (iss, sub, aud, exp, nbf, iat, jti).
+// JWT claims (iss, sub, aud, exp, nbf, iat, jti). When a cookie option is
+// specified it also returns an error if signer's signatures are too large for
+// any JWT to fit in a cookie, see CheckCookieSigner.
 func NewJWTIssuer(signer Signer, opts ...JWTIssuerOption) (http.Handler, error) {
 	if signer == nil {
 		return nil, fmt.Errorf("jwtutil.NewJWTIssuer: signer cannot be nil")
@@ -232,6 +234,11 @@ func NewJWTIssuer(signer Signer, opts ...JWTIssuerOption) (http.Handler, error) 
 	}
 	if !o.directSet && o.cookieName == "" {
 		o.direct = true
+	}
+	if o.cookieName != "" {
+		if err := CheckCookieSigner(signer); err != nil {
+			return nil, fmt.Errorf("jwtutil.NewJWTIssuer: %w", err)
+		}
 	}
 	return &jwtIssuerHandler{
 		signer: signer,

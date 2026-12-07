@@ -627,6 +627,20 @@ func TestCookieInsecure(t *testing.T) {
 		t.Errorf("cookie is not insecure: %#v", cookie)
 	}
 
+	// Cookie itself returns the cookie with the insecure attributes, ie. as
+	// it would be written.
+	tok, err := cs.NewToken("subject", nil)
+	if err != nil {
+		t.Fatalf("NewToken: %v", err)
+	}
+	ck, err := cs.Cookie(ctx, tok)
+	if err != nil {
+		t.Fatalf("Cookie: %v", err)
+	}
+	if ck.Name != "jwt" || ck.Secure || ck.HttpOnly || ck.SameSite != http.SameSiteDefaultMode {
+		t.Errorf("Cookie is not insecure: %#v", ck)
+	}
+
 	cvc := csc.ValidatorConfig()
 	cv, err := cvc.NewCookieValidator(ctx, pubInfo)
 	if err != nil {
@@ -671,22 +685,49 @@ func TestCookieSignerSizeLimit(t *testing.T) {
 		t.Fatalf("Issue wrote %d Set-Cookie headers on error", got)
 	}
 
-	// An ML-DSA-65 signature (~4.4 KiB base64url) exceeds MaxSafeCookieSize.
+	// An ML-DSA-65 signature (~4.4 KiB base64url) can never fit, so the
+	// CookieSigner is refused at construction.
 	mldsaInfo, err := jwtutil.NewMLDSAKeyInfo(testKeyUser, testKeyID, mldsa.MLDSA65())
 	if err != nil {
 		t.Fatal(err)
 	}
 	mldsaCtx := keys.ContextWithKey(context.Background(), mldsaInfo)
-	mldsaCS, err := csc.NewCookieSigner(mldsaCtx, testKeySpec)
+	if _, err := csc.NewCookieSigner(mldsaCtx, testKeySpec); !errors.Is(err, cookies.ErrCookieTooLarge) {
+		t.Fatalf("NewCookieSigner (ML-DSA-65): expected ErrCookieTooLarge, got %v", err)
+	}
+}
+
+// TestCheckCookieSigner covers which signing keys produce JWTs that can fit
+// in a cookie.
+func TestCheckCookieSigner(t *testing.T) {
+	ed, err := jwtutil.NewED25519KeyInfo(testKeyUser, testKeyID)
 	if err != nil {
-		t.Fatalf("NewCookieSigner (ML-DSA-65): %v", err)
+		t.Fatal(err)
 	}
-	rec = httptest.NewRecorder()
-	if err := mldsaCS.Issue(mldsaCtx, rec, "subject", nil); !errors.Is(err, cookies.ErrCookieTooLarge) {
-		t.Fatalf("ML-DSA-65 Issue: expected ErrCookieTooLarge, got %v", err)
+	infos := map[string]keys.Info{"ed25519": ed}
+	for name, params := range map[string]mldsa.Parameters{
+		"mldsa44": mldsa.MLDSA44(), "mldsa65": mldsa.MLDSA65(), "mldsa87": mldsa.MLDSA87(),
+	} {
+		info, err := jwtutil.NewMLDSAKeyInfo(testKeyUser, testKeyID, params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		infos[name] = info
 	}
-	if got := len(rec.Header().Values("Set-Cookie")); got != 0 {
-		t.Fatalf("ML-DSA-65 Issue wrote %d Set-Cookie headers on error", got)
+	for name, tooLarge := range map[string]bool{
+		"ed25519": false, "mldsa44": false, "mldsa65": true, "mldsa87": true,
+	} {
+		signer, err := jwtutil.NewSignerFromKeyInfo(t.Context(), infos[name])
+		if err != nil {
+			t.Fatalf("%v: %v", name, err)
+		}
+		err = jwtutil.CheckCookieSigner(signer)
+		if got := errors.Is(err, cookies.ErrCookieTooLarge); got != tooLarge {
+			t.Errorf("%v: CheckCookieSigner: got %v, want too large: %v", name, err, tooLarge)
+		}
+		if !tooLarge && err != nil {
+			t.Errorf("%v: CheckCookieSigner: unexpected error: %v", name, err)
+		}
 	}
 }
 

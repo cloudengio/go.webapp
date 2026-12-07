@@ -689,8 +689,8 @@ func TestJWTIssuerCookieSizeLimit(t *testing.T) {
 		})
 	}
 
-	// ML-DSA-44 fits in a cookie, whereas ML-DSA-65 exceeds MaxSafeCookieSize
-	// as a cookie but still succeeds in direct response mode.
+	// ML-DSA-44 fits in a cookie, whereas an ML-DSA-65 cookie issuer is refused
+	// at construction but ML-DSA-65 still succeeds in direct response mode.
 	mldsa44Info, err := jwtutil.NewMLDSAKeyInfo("", "mldsa44-key", mldsa.MLDSA44())
 	if err != nil {
 		t.Fatal(err)
@@ -717,14 +717,11 @@ func TestJWTIssuerCookieSizeLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h65Cookie := jwtutil.NewJWTIssuerMust(mldsa65Signer,
+	if _, err := jwtutil.NewJWTIssuer(mldsa65Signer,
 		jwtutil.WithSubject("u"),
 		jwtutil.WithSecureCookie("session_token", cookies.ScopeAndDuration{}),
-	)
-	w65Cookie := httptest.NewRecorder()
-	h65Cookie.ServeHTTP(w65Cookie, httptest.NewRequest(http.MethodGet, "/login", nil))
-	if w65Cookie.Code != http.StatusInternalServerError || len(w65Cookie.Header().Values("Set-Cookie")) != 0 {
-		t.Fatalf("expected ML-DSA-65 JWT cookie to be rejected: status=%d cookies=%d", w65Cookie.Code, len(w65Cookie.Header().Values("Set-Cookie")))
+	); !errors.Is(err, cookies.ErrCookieTooLarge) {
+		t.Fatalf("expected ML-DSA-65 cookie issuer to be refused with ErrCookieTooLarge, got %v", err)
 	}
 
 	h65Direct := jwtutil.NewJWTIssuerMust(mldsa65Signer, jwtutil.WithSubject("u"))

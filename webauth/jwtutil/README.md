@@ -48,6 +48,18 @@ claim.
 
 
 ## Functions
+### Func CheckCookieSigner
+```go
+func CheckCookieSigner(signer Signer) error
+```
+CheckCookieSigner returns an error wrapping cookies.ErrCookieTooLarge if
+the signatures created by signer are, on their own, too large for any
+JWT that it signs to fit in a cookie of cookies.MaxSafeCookieSize bytes.
+ML-DSA-65 and ML-DSA-87 keys fail this check; ML-DSA-44 and classical (RSA,
+ECDSA, Ed25519) keys pass it. It returns nil if the signature size cannot
+be determined from signer's public key, in which case oversized cookies are
+still rejected when they are created.
+
 ### Func CloneKeyInfoForPublicKey
 ```go
 func CloneKeyInfoForPublicKey(info keys.Info) keys.Info
@@ -108,7 +120,9 @@ func NewJWTIssuer(signer Signer, opts ...JWTIssuerOption) (http.Handler, error)
 NewJWTIssuer creates a new http.Handler that issues JWTs using signer
 according to the configured options. It returns an error if signer is nil,
 if more than one cookie option is specified, or if any custom claims match
-reserved standard JWT claims (iss, sub, aud, exp, nbf, iat, jti).
+reserved standard JWT claims (iss, sub, aud, exp, nbf, iat, jti). When a
+cookie option is specified it also returns an error if signer's signatures
+are too large for any JWT to fit in a cookie, see CheckCookieSigner.
 
 ### Func NewJWTIssuerMust
 ```go
@@ -187,9 +201,11 @@ matching JWTCookieValidatorConfig (see ValidatorConfig).
 ```go
 func (cs *CookieSigner) Cookie(ctx context.Context, token jwt.Token) (*http.Cookie, error)
 ```
-Cookie signs token and returns a cookie containing it that is
-scoped and expires as specified by the configuration. It returns
-cookies.ErrCookieTooLarge if the serialized cookie exceeds
+Cookie signs token and returns a cookie containing it that is named, scoped
+and expires as specified by the configuration. The cookie is HttpOnly,
+Secure and SameSiteStrictMode unless the configuration is Insecure,
+in which case those attributes are cleared. It returns an error
+wrapping cookies.ErrCookieTooLarge if the serialized cookie exceeds
 cookies.MaxSafeCookieSize.
 
 
