@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	cloudeng.io/cicd v0.0.0-20261123235553-076c9b54dc11
-	cloudeng.io/cmdutil v0.0.0-20261123235553-076c9b54dc11
+	cloudeng.io/cmdutil v0.0.0-20261207162947-d9f98b2bf7c9
 	cloudeng.io/errors v0.0.14-0.20260312171538-61fcde6ce278
 	cloudeng.io/file v0.0.0-20261207162947-d9f98b2bf7c9
 	cloudeng.io/io v0.0.0-20261123235553-076c9b54dc11
