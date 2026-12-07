@@ -6,6 +6,8 @@ package jwtutil
 
 import (
 	"context"
+	"crypto/mldsa"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"maps"
@@ -36,6 +38,10 @@ func isReservedClaim(key string) bool {
 	}
 }
 
+// prepareNamedCookie names ck and sets its security attributes: by default
+// HttpOnly, Secure and SameSiteStrictMode (matching cookies.Secure and
+// cookies.ScopeAndDuration.Cookie); when insecure is true those attributes
+// are cleared so that the cookie is also sent over plain HTTP.
 func prepareNamedCookie(name string, insecure bool, ck *http.Cookie) {
 	ck.Name = name
 	if insecure {
@@ -49,20 +55,40 @@ func prepareNamedCookie(name string, insecure bool, ck *http.Cookie) {
 	ck.SameSite = http.SameSiteStrictMode
 }
 
-// setNamedCookie sets ck under name, honoring insecure: by default the cookie
-// is set securely (HttpOnly, Secure, SameSiteStrictMode, matching
-// cookies.ScopeAndDuration.Cookie's own defaults); when insecure is true,
-// those attributes are cleared from ck first so that it is sent over plain
-// HTTP too. It returns cookies.ErrCookieTooLarge if the serialized cookie
-// exceeds cookies.MaxSafeCookieSize.
-func setNamedCookie(rw http.ResponseWriter, name string, insecure bool, ck *http.Cookie) error { //nolint:gosec // G124: insecure is an explicit, documented opt-in.
-	if insecure {
-		ck.Secure = false
-		ck.HttpOnly = false
-		ck.SameSite = http.SameSiteDefaultMode
-		return cookies.T(name).SetChecked(rw, ck)
+// setNamedCookie sets ck under name, honoring insecure as per
+// prepareNamedCookie. It returns cookies.ErrCookieTooLarge, without setting the
+// cookie, if the serialized cookie exceeds cookies.MaxSafeCookieSize.
+func setNamedCookie(rw http.ResponseWriter, name string, insecure bool, ck *http.Cookie) error {
+	prepareNamedCookie(name, insecure, ck)
+	if err := cookies.CheckSize(ck); err != nil {
+		return err
 	}
-	return cookies.Secure(name).SetChecked(rw, ck)
+	http.SetCookie(rw, ck) //nolint:gosec // G124: insecure is an explicit, documented opt-in.
+	return nil
+}
+
+// CheckCookieSigner returns an error wrapping cookies.ErrCookieTooLarge if the
+// signatures created by signer are, on their own, too large for any JWT that
+// it signs to fit in a cookie of cookies.MaxSafeCookieSize bytes. ML-DSA-65
+// and ML-DSA-87 keys fail this check; ML-DSA-44 and classical (RSA, ECDSA,
+// Ed25519) keys pass it. It returns nil if the signature size cannot be
+// determined from signer's public key, in which case oversized cookies are
+// still rejected when they are created.
+func CheckCookieSigner(signer Signer) error {
+	pub, err := signer.PublicKey()
+	if err != nil {
+		return fmt.Errorf("failed to obtain signer public key: %w", err)
+	}
+	mpub, err := jwk.Export[*mldsa.PublicKey](pub)
+	if err != nil || mpub == nil {
+		return nil //nolint:nilerr // not an ML-DSA key, its signatures are small enough.
+	}
+	params := mpub.Parameters()
+	if n := base64.RawURLEncoding.EncodedLen(params.SignatureSize()); n > cookies.MaxSafeCookieSize {
+		return fmt.Errorf("%w: %v JWT signatures are %d bytes when encoded, more than the %d bytes allowed for a whole cookie; use ML-DSA-44 or a classical key",
+			cookies.ErrCookieTooLarge, params, n, cookies.MaxSafeCookieSize)
+	}
+	return nil
 }
 
 // readNamedCookie reads the cookie named name from r; insecure only affects
@@ -96,6 +122,9 @@ func (c JWTCookieSignerConfig) NewCookieSigner(ctx context.Context, spec keys.Ke
 	}
 	signer, err := SignerForKey(ctx, spec)
 	if err != nil {
+		return nil, err
+	}
+	if err := CheckCookieSigner(signer); err != nil {
 		return nil, err
 	}
 	return &CookieSigner{
@@ -157,9 +186,12 @@ func (cs *CookieSigner) NewToken(subject string, claims map[string]any) (jwt.Tok
 	return builder.Build()
 }
 
-// Cookie signs token and returns a cookie containing it that is scoped and
-// expires as specified by the configuration. It returns cookies.ErrCookieTooLarge
-// if the serialized cookie exceeds cookies.MaxSafeCookieSize.
+// Cookie signs token and returns a cookie containing it that is named, scoped
+// and expires as specified by the configuration. The cookie is HttpOnly, Secure
+// and SameSiteStrictMode unless the configuration is Insecure, in which case
+// those attributes are cleared. It returns an error wrapping
+// cookies.ErrCookieTooLarge if the serialized cookie exceeds
+// cookies.MaxSafeCookieSize.
 func (cs *CookieSigner) Cookie(ctx context.Context, token jwt.Token) (*http.Cookie, error) {
 	signed, err := cs.Sign(ctx, token)
 	if err != nil {
@@ -187,7 +219,8 @@ func (cs *CookieSigner) SetCookie(ctx context.Context, rw http.ResponseWriter, t
 	if err != nil {
 		return err
 	}
-	return setNamedCookie(rw, cs.cfg.Name, cs.cfg.Insecure, ck)
+	http.SetCookie(rw, ck) //nolint:gosec // G124: Cookie set the configured security attributes.
+	return nil
 }
 
 // Issue creates, signs and sets a cookie containing a token for subject and
@@ -284,10 +317,6 @@ func (cv *CookieValidator) ClearCookie(rw http.ResponseWriter) {
 	ck := cv.cfg.Cookie("") //nolint:gosec // G124: the cookie is being deleted.
 	ck.Expires = time.Time{}
 	ck.MaxAge = -1
-	if cv.cfg.Insecure {
-		prepareNamedCookie(cv.cfg.Name, true, ck)
-		cookies.T(cv.cfg.Name).Set(rw, ck)
-		return
-	}
-	cookies.Secure(cv.cfg.Name).Set(rw, ck)
+	prepareNamedCookie(cv.cfg.Name, cv.cfg.Insecure, ck)
+	http.SetCookie(rw, ck) //nolint:gosec // G124: the cookie is being deleted.
 }

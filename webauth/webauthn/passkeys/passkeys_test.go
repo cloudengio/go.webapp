@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
 	"cloudeng.io/webapp/cookies"
@@ -262,6 +263,7 @@ func TestHandler_FinishRegistration_MissingCookie(t *testing.T) {
 }
 
 func TestJWTCookieLoginManager_CookieSizeLimit(t *testing.T) {
+	// ML-DSA-65 JWTs can never fit in a cookie, so the manager is refused.
 	info, err := jwtutil.NewMLDSAKeyInfo("u", "k", mldsa.MLDSA65())
 	if err != nil {
 		t.Fatal(err)
@@ -270,7 +272,22 @@ func TestJWTCookieLoginManager_CookieSizeLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lm, err := passkeys.NewJWTCookieLoginManager(signer, "issuer", cookies.ScopeAndDuration{})
+	if _, err := passkeys.NewJWTCookieLoginManager(signer, "issuer", cookies.ScopeAndDuration{}); !errors.Is(err, cookies.ErrCookieTooLarge) {
+		t.Fatalf("expected ErrCookieTooLarge, got %v", err)
+	}
+
+	// A cookie that is too large for other reasons, here a very long path,
+	// is rejected when it is set.
+	info, err = jwtutil.NewED25519KeyInfo("u", "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err = jwtutil.NewSignerFromKeyInfo(t.Context(), info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lm, err := passkeys.NewJWTCookieLoginManager(signer, "issuer",
+		cookies.ScopeAndDuration{Path: "/" + strings.Repeat("p", cookies.MaxSafeCookieSize)})
 	if err != nil {
 		t.Fatal(err)
 	}

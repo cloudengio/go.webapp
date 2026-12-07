@@ -216,7 +216,9 @@ func NewJWTCookieLoginManager(signer jwtutil.Signer, issuer string, cookie cooki
 ```
 NewJWTCookieLoginManager creates a new JWTCookieLoginManager instance.
 Since signer only signs, the Validator used to verify the tokens it issues
-(see AuthenticateUser) is built here from its public key.
+(see AuthenticateUser) is built here from its public key. It returns an
+error if signer's signatures are too large for its JWTs to fit in a cookie,
+see jwtutil.CheckCookieSigner.
 
 
 

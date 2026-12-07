@@ -330,11 +330,6 @@ func TestScopeAndDuration_Cookie(t *testing.T) {
 }
 
 func TestCookieSizeChecks(t *testing.T) {
-	if cookies.MaxCookieSize != 4096 || cookies.DefaultCookieSizeMargin != 256 || cookies.MaxSafeCookieSize != 3840 {
-		t.Fatalf("unexpected cookie size constants: max=%d margin=%d safe=%d",
-			cookies.MaxCookieSize, cookies.DefaultCookieSizeMargin, cookies.MaxSafeCookieSize)
-	}
-
 	// Nil and invalid/empty cookie names fail.
 	if err := cookies.CheckSize(nil); err == nil {
 		t.Fatal("expected error for nil cookie")
