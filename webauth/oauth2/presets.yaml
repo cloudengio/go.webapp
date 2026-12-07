@@ -1,0 +1,44 @@
+providers:
+  amazon:
+    auth_url: https://www.amazon.com/ap/oa
+    token_url: https://api.amazon.com/auth/o2/token
+    pkce: true
+  apple:
+    auth_url: https://appleid.apple.com/auth/authorize
+    token_url: https://appleid.apple.com/auth/token
+    pkce: true
+  dropbox:
+    auth_url: https://www.dropbox.com/oauth2/authorize
+    token_url: https://api.dropboxapi.com/oauth2/token
+    pkce: true
+  github:
+    auth_url: https://github.com/login/oauth/authorize
+    token_url: https://github.com/login/oauth/access_token
+    pkce: true
+  gitlab:
+    auth_url: https://gitlab.com/oauth/authorize
+    token_url: https://gitlab.com/oauth/token
+    pkce: true
+  google:
+    auth_url: https://accounts.google.com/o/oauth2/auth
+    token_url: https://oauth2.googleapis.com/token
+    auth_style: params
+    pkce: true
+  microsoft:
+    auth_url: https://login.live.com/oauth20_authorize.srf
+    token_url: https://login.live.com/oauth20_token.srf
+    pkce: true
+  schwab:
+    auth_url: https://api.schwabapi.com/v1/oauth/authorize
+    token_url: https://api.schwabapi.com/v1/oauth/token
+    auth_style: header
+    pkce: false
+  slack:
+    auth_url: https://slack.com/oauth/v2/authorize
+    token_url: https://slack.com/api/oauth.v2.access
+    pkce: true
+  spotify:
+    auth_url: https://accounts.spotify.com/authorize
+    token_url: https://accounts.spotify.com/api/token
+    auth_style: header
+    pkce: true
