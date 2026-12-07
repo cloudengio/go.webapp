@@ -21,6 +21,7 @@ require (
 	github.com/go-webauthn/webauthn v0.18.2
 	github.com/lestrrat-go/jwx/v4 v4.7.2
 	github.com/stretchr/testify v1.12.1
+	github.com/things-go/go-socks5 v0.1.4
 	golang.org/x/crypto v0.60.0
 	golang.org/x/net v0.63.0
 	gopkg.in/yaml.v3 v3.0.1
@@ -39,7 +40,6 @@ require (
 	github.com/lestrrat-go/dsig v1.5.0 // indirect
 	github.com/lestrrat-go/option/v3 v3.0.0-alpha1 // indirect
 	github.com/philhofer/fwd v1.2.1 // indirect
-	github.com/things-go/go-socks5 v0.1.4 // indirect
 	github.com/tinylib/msgp v1.6.5 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
