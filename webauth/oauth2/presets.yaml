@@ -1,0 +1,99 @@
+# Built-in provider presets. This file uses the same schema as user
+# configuration (see Config and ProviderConfig); a provider selects a preset
+# with 'provider: <name>' and any field it sets overrides the preset.
+#
+# {name} placeholders in auth_url and token_url are replaced by the
+# provider's endpoint_vars; a preset may supply defaults for them.
+providers:
+  amazon:
+    auth_url: https://www.amazon.com/ap/oa
+    token_url: https://api.amazon.com/auth/o2/token
+    pkce: true
+
+  # Sign in with Apple. Apple requires a form_post callback whenever the
+  # name or email scopes are requested, and a client secret that is an ES256
+  # signed JWT; set client_secret_jwt.key (the .p8 key), client_secret_jwt.kid
+  # (its Key ID) and client_secret_jwt.issuer (the Team ID).
+  apple:
+    auth_url: https://appleid.apple.com/auth/authorize
+    token_url: https://appleid.apple.com/auth/token
+    auth_style: params
+    response_mode: form_post
+    pkce: true
+    client_secret_jwt:
+      audience: https://appleid.apple.com
+
+  # Auth0; set endpoint_vars.domain to the tenant's domain, eg.
+  # example.us.auth0.com.
+  auth0:
+    auth_url: https://{domain}/authorize
+    token_url: https://{domain}/oauth/token
+    auth_style: params
+    pkce: true
+
+  dropbox:
+    auth_url: https://www.dropbox.com/oauth2/authorize
+    token_url: https://api.dropboxapi.com/oauth2/token
+    pkce: true
+
+  github:
+    auth_url: https://github.com/login/oauth/authorize
+    token_url: https://github.com/login/oauth/access_token
+    pkce: true
+
+  gitlab:
+    auth_url: https://gitlab.com/oauth/authorize
+    token_url: https://gitlab.com/oauth/token
+    pkce: true
+
+  google:
+    auth_url: https://accounts.google.com/o/oauth2/auth
+    token_url: https://oauth2.googleapis.com/token
+    auth_style: params
+    pkce: true
+
+  # The Microsoft identity platform (v2.0) for work, school and personal
+  # accounts. endpoint_vars.tenant may be common (the default),
+  # organizations, consumers, or a tenant ID or domain. Request the
+  # offline_access scope to obtain refresh tokens.
+  microsoft:
+    auth_url: https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize
+    token_url: https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token
+    endpoint_vars:
+      tenant: common
+    pkce: true
+
+  # The legacy Live Connect endpoints, for personal Microsoft accounts only.
+  microsoft-live:
+    auth_url: https://login.live.com/oauth20_authorize.srf
+    token_url: https://login.live.com/oauth20_token.srf
+    pkce: true
+
+  # Okta; set endpoint_vars.domain to the Okta domain, eg.
+  # example.okta.com. endpoint_vars.authorization_server defaults to the
+  # default custom authorization server.
+  okta:
+    auth_url: https://{domain}/oauth2/{authorization_server}/v1/authorize
+    token_url: https://{domain}/oauth2/{authorization_server}/v1/token
+    endpoint_vars:
+      authorization_server: default
+    pkce: true
+
+  # Charles Schwab does not support PKCE and requires HTTP Basic client
+  # authentication.
+  schwab:
+    auth_url: https://api.schwabapi.com/v1/oauth/authorize
+    token_url: https://api.schwabapi.com/v1/oauth/token
+    auth_style: header
+    pkce: false
+
+  slack:
+    auth_url: https://slack.com/oauth/v2/authorize
+    token_url: https://slack.com/api/oauth.v2.access
+    pkce: true
+
+  spotify:
+    auth_url: https://accounts.spotify.com/authorize
+    token_url: https://accounts.spotify.com/api/token
+    auth_style: header
+    pkce: true

@@ -24,6 +24,7 @@ require (
 	github.com/things-go/go-socks5 v0.1.4
 	golang.org/x/crypto v0.60.0
 	golang.org/x/net v0.63.0
+	golang.org/x/oauth2 v0.38.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
