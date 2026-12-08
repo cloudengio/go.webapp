@@ -14,9 +14,12 @@ import (
 )
 
 func ExampleNewManager() {
-	// Multiple providers can be configured in a single server configuration.
+	// Multiple providers can be configured in a single server configuration,
+	// along with the Manager's own options.
 	const spec = `
 redirect_base_url: http://127.0.0.1:8080
+state:
+  insecure_cookie: true
 providers:
   google:
     provider: google
@@ -30,18 +33,27 @@ providers:
     client_id: schwab-app-key
     client_secret: schwab-app-secret
     redirect_url: https://127.0.0.1:8443/oauth2/callback/schwab
+  work:
+    provider: microsoft
+    client_id: ms-client-id
+    client_secret: ms-client-secret
+    endpoint_vars:
+      tenant: contoso.onmicrosoft.com
+    scopes: [openid, offline_access]
 `
 	cfg, err := oauth2.ParseYAML([]byte(spec))
 	if err != nil {
 		panic(err)
 	}
 
-	mgr, err := oauth2.NewManager(cfg, oauth2.WithInsecureStateCookie(true))
+	mgr, err := oauth2.NewManager(context.Background(), cfg)
 	if err != nil {
 		panic(err)
 	}
 
 	fmt.Println("providers:", mgr.Providers())
+	ep, _ := mgr.Endpoint("work")
+	fmt.Println("work token url:", ep.TokenURL)
 
 	// Inspect the login redirect generated for Google vs Schwab.
 	handler := mgr.Handler()
@@ -62,7 +74,8 @@ providers:
 	fmt.Println("session provider:", sess.Provider, "has state:", sess.State != "")
 
 	// Output:
-	// providers: [google schwab]
+	// providers: [google schwab work]
+	// work token url: https://login.microsoftonline.com/contoso.onmicrosoft.com/oauth2/v2.0/token
 	// google login status: 302
 	// schwab login status: 302
 	// session provider: google has state: true

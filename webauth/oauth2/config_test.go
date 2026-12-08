@@ -97,7 +97,7 @@ providers:
 		t.Errorf("Clone mutated original Scopes")
 	}
 
-	mgr, err := oauth2.NewManager(cfg)
+	mgr, err := oauth2.NewManager(t.Context(), cfg)
 	if err != nil {
 		t.Fatalf("NewManager failed: %v", err)
 	}

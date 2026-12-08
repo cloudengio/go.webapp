@@ -12,13 +12,13 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"path"
 	"slices"
 	"strings"
 	"time"
 
 	"cloudeng.io/file"
 	"cloudeng.io/logging/ctxlog"
-	"cloudeng.io/webapp/cookies"
 	xoauth2 "golang.org/x/oauth2"
 )
 
@@ -47,6 +47,9 @@ var (
 	// ErrInvalidRedirect indicates an untrusted post-login redirect target.
 	ErrInvalidRedirect = errors.New("untrusted oauth2 redirect target")
 )
+
+// maxCallbackBody bounds the size of form_post callback request bodies.
+const maxCallbackBody = 64 << 10
 
 // AuthorizationError represents an OAuth 2.0 error response returned by an
 // authorization server to the callback endpoint.
@@ -81,6 +84,10 @@ type Result struct {
 	Token      *xoauth2.Token
 	RedirectTo string
 	State      string
+	// CallbackValues holds the parameters of the callback request other than
+	// code and state, for example the user parameter that Sign in with Apple
+	// posts on a user's first login. It is nil for CompleteAuth.
+	CallbackValues url.Values
 }
 
 // ResultHandler handles the HTTP response after a successful OAuth 2.0 callback
@@ -94,6 +101,8 @@ type ErrorHandler func(w http.ResponseWriter, r *http.Request, provider string, 
 type managerOptions struct {
 	httpClient          *http.Client
 	stateStore          *StateStore
+	stateFS             file.ObjectFS
+	stateStoreOpts      []StateStoreOption
 	customPresets       map[string]ProviderConfig
 	stateCookieName     string
 	insecureStateCookie bool
@@ -103,11 +112,12 @@ type managerOptions struct {
 	now                 func() time.Time
 }
 
-// Option configures a Manager.
+// Option configures a Manager. Config.Options returns the Options implied by
+// a Config.
 type Option func(*managerOptions)
 
 // WithHTTPClient sets the HTTP client used for OAuth 2.0 token exchanges and
-// refreshes. Defaults to a client with a 30-second timeout.
+// refreshes. Defaults to a client with a DefaultHTTPTimeout timeout.
 func WithHTTPClient(client *http.Client) Option {
 	return func(o *managerOptions) {
 		if client != nil {
@@ -117,7 +127,8 @@ func WithHTTPClient(client *http.Client) Option {
 }
 
 // WithStateStore sets the StateStore used to persist single-use authorization
-// states. Defaults to NewMemoryStateStore().
+// states, taking precedence over WithStateFS and WithStateStoreOptions.
+// Defaults to an in-memory StateStore.
 func WithStateStore(store *StateStore) Option {
 	return func(o *managerOptions) {
 		if store != nil {
@@ -126,11 +137,20 @@ func WithStateStore(store *StateStore) Option {
 	}
 }
 
-// WithStateFS configures a StateStore backed by objfs (and optional
-// StateStoreOption settings) to persist single-use authorization states.
+// WithStateFS persists single-use authorization states in objfs, configured
+// by opts and by any WithStateStoreOptions.
 func WithStateFS(objfs file.ObjectFS, opts ...StateStoreOption) Option {
 	return func(o *managerOptions) {
-		o.stateStore = NewStateStore(objfs, opts...)
+		o.stateFS = objfs
+		o.stateStoreOpts = append(o.stateStoreOpts, opts...)
+	}
+}
+
+// WithStateStoreOptions configures the StateStore created by the Manager
+// (in memory, or in the ObjectFS supplied via WithStateFS).
+func WithStateStoreOptions(opts ...StateStoreOption) Option {
+	return func(o *managerOptions) {
+		o.stateStoreOpts = append(o.stateStoreOpts, opts...)
 	}
 }
 
@@ -145,9 +165,10 @@ func WithPreset(name string, preset ProviderConfig) Option {
 	}
 }
 
-// WithStateCookieName overrides the cookie name used to bind browser-initiated
-// login requests to callbacks (defaults to DefaultStateCookieName). Passing ""
-// disables browser state cookie binding.
+// WithStateCookieName overrides the name of the cookie used to bind
+// browser-initiated login requests to callbacks (defaults to
+// DefaultStateCookieName). Passing "" disables browser binding, and with it
+// the limit of one outstanding login per browser.
 func WithStateCookieName(name string) Option {
 	return func(o *managerOptions) {
 		o.stateCookieName = name
@@ -163,8 +184,8 @@ func WithInsecureStateCookie(insecure bool) Option {
 }
 
 // WithRedirectQueryParam configures the query parameter read by LoginHandler
-// for post-login redirect targets (defaults to "redirect"). Passing "" disables
-// query-supplied redirect targets.
+// for post-login redirect targets (defaults to DefaultRedirectQueryParam).
+// Passing "" disables query-supplied redirect targets.
 func WithRedirectQueryParam(param string) Option {
 	return func(o *managerOptions) {
 		o.redirectQueryParam = param
@@ -172,7 +193,9 @@ func WithRedirectQueryParam(param string) Option {
 }
 
 // WithResultHandler configures how HTTP callbacks handle successful token
-// exchanges.
+// exchanges. The default handler redirects to the post-login target, or
+// writes a plain text confirmation, and discards the token: servers that
+// need the token must supply their own ResultHandler.
 func WithResultHandler(fn ResultHandler) Option {
 	return func(o *managerOptions) {
 		o.resultHandler = fn
@@ -242,30 +265,45 @@ func WithScopes(scopes ...string) AuthOption {
 // Manager coordinates 3-legged OAuth 2.0 flows across one or more configured
 // providers. It is safe for concurrent use by multiple goroutines.
 type Manager struct {
-	cfg            Config
-	loginPrefix    string
-	callbackPrefix string
-	stateTTL       time.Duration
-	providers      map[string]resolvedProvider
-	providerNames  []string
-	opts           managerOptions
+	allowedRedirects []string
+	loginPrefix      string
+	callbackPrefix   string
+	stateTTL         time.Duration
+	providers        map[string]resolvedProvider
+	providerNames    []string
+	formPost         bool
+	handler          http.Handler
+	opts             managerOptions
 }
 
-// NewManager validates cfg and constructs a multi-provider Manager.
-func NewManager(cfg Config, opts ...Option) (*Manager, error) {
+// NewManager validates cfg and constructs a multi-provider Manager. The
+// Options implied by cfg (see Config.Options) are applied before opts, so
+// opts take precedence. ctx must carry a cloudeng.io/cmdutil/keys key store
+// containing any keys named by the providers' client_secret_key or
+// client_secret_jwt settings; it is not retained.
+func NewManager(ctx context.Context, cfg Config, opts ...Option) (*Manager, error) {
 	o := managerOptions{
-		httpClient:         &http.Client{Timeout: 30 * time.Second},
+		httpClient:         &http.Client{Timeout: DefaultHTTPTimeout},
 		stateCookieName:    DefaultStateCookieName,
-		redirectQueryParam: "redirect",
+		redirectQueryParam: DefaultRedirectQueryParam,
 		now:                time.Now,
 	}
-	for _, fn := range opts {
+	for _, fn := range append(cfg.Options(), opts...) {
 		if fn != nil {
 			fn(&o)
 		}
 	}
+	if err := cfg.State.validate(); err != nil {
+		return nil, err
+	}
+	if o.stateCookieName != "" {
+		if err := validateCookieName(o.stateCookieName); err != nil {
+			return nil, err
+		}
+	}
 	if o.stateStore == nil {
-		o.stateStore = NewMemoryStateStore(withClock(o.now))
+		storeOpts := append([]StateStoreOption{withClock(o.now)}, o.stateStoreOpts...)
+		o.stateStore = NewStateStore(o.stateFS, storeOpts...)
 	}
 
 	loginPrefix, callbackPrefix, stateTTL, err := cfg.normalizedPrefixes()
@@ -276,6 +314,14 @@ func NewManager(cfg Config, opts ...Option) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	formPost := false
+	for name, p := range providers {
+		if p, err = bindProvider(ctx, p, o); err != nil {
+			return nil, fmt.Errorf("provider %q: %w", name, err)
+		}
+		providers[name] = p
+		formPost = formPost || p.responseMode == ResponseModeFormPost
+	}
 	if o.resultHandler == nil {
 		o.resultHandler = defaultResultHandler
 	}
@@ -284,15 +330,75 @@ func NewManager(cfg Config, opts ...Option) (*Manager, error) {
 	}
 
 	m := &Manager{
-		cfg:            cfg.Clone(),
-		loginPrefix:    loginPrefix,
-		callbackPrefix: callbackPrefix,
-		stateTTL:       stateTTL,
-		providers:      providers,
-		providerNames:  slices.Sorted(maps.Keys(providers)),
-		opts:           o,
+		allowedRedirects: slices.Clone(cfg.AllowedRedirects),
+		loginPrefix:      loginPrefix,
+		callbackPrefix:   callbackPrefix,
+		stateTTL:         stateTTL,
+		providers:        providers,
+		providerNames:    slices.Sorted(maps.Keys(providers)),
+		formPost:         formPost,
+		opts:             o,
+	}
+	if m.handler, err = m.buildHandler(); err != nil {
+		return nil, err
 	}
 	return m, nil
+}
+
+// bindProvider obtains p's client secret from the key store in ctx, if so
+// configured, and creates the HTTP client used for its token requests.
+func bindProvider(ctx context.Context, p resolvedProvider, o managerOptions) (resolvedProvider, error) {
+	if p.responseMode == ResponseModeFormPost && o.stateCookieName != "" && o.insecureStateCookie {
+		return p, fmt.Errorf("%w: response_mode form_post requires a Secure, SameSite=None state cookie and cannot be used with an insecure state cookie", ErrInvalidConfig)
+	}
+	if p.clientKey != nil {
+		cid, sec, err := lookupClientCredentials(ctx, "client_key", *p.clientKey)
+		if err != nil {
+			return p, err
+		}
+		secStr := strings.TrimSpace(string(sec))
+		clear(sec)
+		p.oauthCfg.ClientID = cid
+		if p.clientSecretJWT != nil {
+			if secStr != "" {
+				return p, fmt.Errorf("%w: client_key token must be empty when client_secret_jwt is also set", ErrInvalidConfig)
+			}
+			p.clientSecretJWT = p.clientSecretJWT.withDefaults(cid)
+		} else {
+			p.oauthCfg.ClientSecret = secStr
+		}
+	}
+	if p.clientSecretKey != nil {
+		tok, err := keyToken(ctx, "client_secret_key", *p.clientSecretKey)
+		if err != nil {
+			return p, err
+		}
+		p.oauthCfg.ClientSecret = strings.TrimSpace(string(tok))
+		clear(tok)
+	}
+	if p.clientSecretJWT != nil {
+		js, err := newJWTClientSecret(ctx, *p.clientSecretJWT, o.now)
+		if err != nil {
+			return p, err
+		}
+		p.dynamicSecret = js.secret
+	}
+	p.httpClient = o.httpClient
+	if len(p.tokenParams) > 0 || p.dynamicSecret != nil {
+		c := *o.httpClient
+		base := c.Transport
+		if base == nil {
+			base = http.DefaultTransport
+		}
+		c.Transport = &tokenTransport{
+			base:     base,
+			tokenURL: p.oauthCfg.Endpoint.TokenURL,
+			params:   p.tokenParams,
+			secret:   p.dynamicSecret,
+		}
+		p.httpClient = &c
+	}
+	return p, nil
 }
 
 // Providers returns the sorted list of configured logical provider names.
@@ -389,7 +495,10 @@ func (m *Manager) buildAuthCodeOptions(prov resolvedProvider, overrides map[stri
 }
 
 // CompleteAuth consumes state, verifies provider identity (when expectedProvider
-// is non-empty), and exchanges code for an OAuth 2.0 token.
+// is non-empty), and exchanges code for an OAuth 2.0 token. It is intended for
+// flows started by BeginAuth: a state bound to a browser by the login handler
+// is rejected with ErrInvalidState, since its binding cookie can only be
+// checked by CompleteAuthRequest.
 func (m *Manager) CompleteAuth(ctx context.Context, state, code, expectedProvider string) (*Result, error) {
 	if state == "" {
 		return nil, ErrInvalidState
@@ -404,7 +513,104 @@ func (m *Manager) CompleteAuth(ctx context.Context, state, code, expectedProvide
 	if expectedProvider != "" && entry.Provider != expectedProvider {
 		return nil, fmt.Errorf("%w: expected %q, got %q", ErrProviderMismatch, expectedProvider, entry.Provider)
 	}
+	if entry.BrowserBinding != "" {
+		return nil, fmt.Errorf("%w: state is bound to a browser, use CompleteAuthRequest", ErrInvalidState)
+	}
 	return m.exchangeConsumedState(ctx, state, code, entry)
+}
+
+// CompleteAuthRequest completes the authorization flow for the callback
+// request r, which may be a GET (response_mode query) or a form encoded POST
+// (response_mode form_post). It consumes the state, verifies the provider
+// (when expectedProvider is non-empty) and the browser binding cookie set by
+// the login handler, which it clears, and exchanges the code for a token. An
+// error response from the authorization server is returned as an
+// *AuthorizationError.
+func (m *Manager) CompleteAuthRequest(w http.ResponseWriter, r *http.Request, expectedProvider string) (*Result, error) {
+	res, _, err := m.completeAuthRequest(w, r, expectedProvider)
+	return res, err
+}
+
+func (m *Manager) completeAuthRequest(w http.ResponseWriter, r *http.Request, expectedProvider string) (*Result, string, error) {
+	params, err := callbackParams(w, r)
+	if err != nil {
+		return nil, expectedProvider, err
+	}
+	ctx := r.Context()
+	state := params.Get("state")
+	secret, hasSecret := m.takeStateCookie(w, r, state)
+
+	if errCode := params.Get("error"); errCode != "" {
+		authErr := m.authorizationError(ctx, params, expectedProvider)
+		return nil, authErr.Provider, authErr
+	}
+	if state == "" {
+		return nil, expectedProvider, ErrInvalidState
+	}
+	code := params.Get("code")
+	if code == "" {
+		_, _ = m.opts.stateStore.Consume(ctx, state)
+		return nil, expectedProvider, ErrMissingCode
+	}
+	entry, err := m.opts.stateStore.Consume(ctx, state)
+	if err != nil {
+		return nil, expectedProvider, err
+	}
+	if err := m.checkCallback(r, entry, expectedProvider, secret, hasSecret); err != nil {
+		return nil, entry.Provider, err
+	}
+	res, err := m.exchangeConsumedState(ctx, state, code, entry)
+	if err != nil {
+		return nil, entry.Provider, err
+	}
+	params.Del("state")
+	params.Del("code")
+	if len(params) > 0 {
+		res.CallbackValues = params
+	}
+	return res, entry.Provider, nil
+}
+
+// authorizationError returns the error reported by the authorization server
+// in params, consuming the state, if any, so that it cannot be replayed.
+func (m *Manager) authorizationError(ctx context.Context, params url.Values, expectedProvider string) *AuthorizationError {
+	provider := expectedProvider
+	if state := params.Get("state"); state != "" {
+		if entry, err := m.opts.stateStore.Consume(ctx, state); err == nil && provider == "" {
+			provider = entry.Provider
+		}
+	}
+	return &AuthorizationError{
+		Provider:    provider,
+		Code:        params.Get("error"),
+		Description: params.Get("error_description"),
+		URI:         params.Get("error_uri"),
+	}
+}
+
+// checkCallback verifies that the consumed state entry matches the callback
+// request: its provider, its method and its browser binding.
+func (m *Manager) checkCallback(r *http.Request, entry AuthState, expectedProvider, secret string, hasSecret bool) error {
+	if expectedProvider != "" && entry.Provider != expectedProvider {
+		return fmt.Errorf("%w: expected %q, got %q", ErrProviderMismatch, expectedProvider, entry.Provider)
+	}
+	if r.Method == http.MethodPost && m.providers[entry.Provider].responseMode != ResponseModeFormPost {
+		return fmt.Errorf("%w: provider %q does not use response_mode form_post", ErrInvalidState, entry.Provider)
+	}
+	return m.verifyBrowserBinding(entry, secret, hasSecret)
+}
+
+// callbackParams returns the authorization response parameters from the
+// query of a GET request or the form encoded body of a POST request.
+func callbackParams(w http.ResponseWriter, r *http.Request) (url.Values, error) {
+	if r.Method != http.MethodPost {
+		return r.URL.Query(), nil
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxCallbackBody)
+	if err := r.ParseForm(); err != nil {
+		return nil, fmt.Errorf("%w: malformed callback form: %w", ErrInvalidState, err)
+	}
+	return r.PostForm, nil
 }
 
 func (m *Manager) exchangeConsumedState(ctx context.Context, state, code string, entry AuthState) (*Result, error) {
@@ -420,11 +626,9 @@ func (m *Manager) exchangeConsumedState(ctx context.Context, state, code string,
 	if entry.Verifier != "" {
 		exchOpts = append(exchOpts, xoauth2.VerifierOption(entry.Verifier))
 	}
-	for _, k := range slices.Sorted(maps.Keys(prov.tokenParams)) {
-		exchOpts = append(exchOpts, xoauth2.SetAuthURLParam(k, prov.tokenParams[k]))
-	}
-
-	tok, err := ocfg.Exchange(m.withHTTPClient(ctx), code, exchOpts...)
+	// Token params and any generated client secret are added by the
+	// provider's tokenTransport.
+	tok, err := ocfg.Exchange(withHTTPClient(ctx, prov), code, exchOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("oauth2 token exchange failed for %q: %w", entry.Provider, err)
 	}
@@ -437,23 +641,27 @@ func (m *Manager) exchangeConsumedState(ctx context.Context, state, code string,
 }
 
 // TokenSource returns an auto-refreshing TokenSource for provider seeded with
-// tok, using the Manager's configured HTTP client.
+// tok, using the Manager's configured HTTP client. ctx is retained and used
+// for every subsequent refresh, so it must outlive the TokenSource: do not
+// pass a request scoped context.
 func (m *Manager) TokenSource(ctx context.Context, provider string, tok *xoauth2.Token) (xoauth2.TokenSource, error) {
 	prov, ok := m.providers[provider]
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrUnknownProvider, provider)
 	}
-	return prov.oauthCfg.TokenSource(m.withHTTPClient(ctx), tok), nil
+	return prov.oauthCfg.TokenSource(withHTTPClient(ctx, prov), tok), nil
 }
 
 // Client returns an *http.Client that injects and auto-refreshes OAuth 2.0
-// bearer tokens for provider.
+// bearer tokens for provider. As for TokenSource, ctx is retained for
+// refreshes and must outlive the client.
 func (m *Manager) Client(ctx context.Context, provider string, tok *xoauth2.Token) (*http.Client, error) {
-	ts, err := m.TokenSource(ctx, provider, tok)
-	if err != nil {
-		return nil, err
+	prov, ok := m.providers[provider]
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", ErrUnknownProvider, provider)
 	}
-	return xoauth2.NewClient(m.withHTTPClient(ctx), ts), nil
+	ctx = withHTTPClient(ctx, prov)
+	return xoauth2.NewClient(ctx, prov.oauthCfg.TokenSource(ctx, tok)), nil
 }
 
 // Refresh forces a refresh-token exchange for provider using tok.RefreshToken.
@@ -468,18 +676,18 @@ func (m *Manager) Refresh(ctx context.Context, provider string, tok *xoauth2.Tok
 	seed := *tok
 	seed.AccessToken = ""
 	seed.Expiry = time.Time{}
-	refreshed, err := prov.oauthCfg.TokenSource(m.withHTTPClient(ctx), &seed).Token()
+	refreshed, err := prov.oauthCfg.TokenSource(withHTTPClient(ctx, prov), &seed).Token()
 	if err != nil {
 		return nil, fmt.Errorf("oauth2 token refresh failed for %q: %w", provider, err)
 	}
 	return refreshed, nil
 }
 
-func (m *Manager) withHTTPClient(ctx context.Context) context.Context {
-	if m.opts.httpClient == nil {
+func withHTTPClient(ctx context.Context, prov resolvedProvider) context.Context {
+	if prov.httpClient == nil {
 		return ctx
 	}
-	return context.WithValue(ctx, xoauth2.HTTPClient, m.opts.httpClient)
+	return context.WithValue(ctx, xoauth2.HTTPClient, prov.httpClient)
 }
 
 // Handler returns an http.Handler serving multi-provider login initiation and
@@ -487,19 +695,39 @@ func (m *Manager) withHTTPClient(ctx context.Context) context.Context {
 //   - GET {LoginPrefix}/{provider}
 //   - GET {CallbackPrefix}/{provider}
 //   - GET {CallbackPrefix}
+//
+// The callback routes also accept POST when any provider uses response_mode
+// form_post. Unless WithResultHandler is used, a successful callback discards
+// the token, see WithResultHandler.
 func (m *Manager) Handler() http.Handler {
+	return m.handler
+}
+
+// buildHandler creates the Handler's ServeMux, converting the panic that
+// ServeMux raises for conflicting patterns into an error.
+func (m *Manager) buildHandler() (h http.Handler, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%w: login_prefix %q and callback_prefix %q conflict: %v", ErrInvalidConfig, m.loginPrefix, m.callbackPrefix, r)
+		}
+	}()
 	mux := http.NewServeMux()
 	loginBase := strings.TrimRight(m.loginPrefix, "/")
 	callbackBase := strings.TrimRight(m.callbackPrefix, "/")
-
-	mux.HandleFunc("GET "+loginBase+"/{provider}", m.handleLoginRoute)
-	mux.HandleFunc("GET "+callbackBase+"/{provider}", m.handleCallbackRoute)
-	if callbackBase == "" {
-		mux.HandleFunc("GET /{$}", m.handleCallbackRoute)
-	} else {
-		mux.HandleFunc("GET "+callbackBase, m.handleCallbackRoute)
+	callbackExact := callbackBase
+	if callbackExact == "" {
+		callbackExact = "/{$}"
 	}
-	return mux
+	mux.HandleFunc("GET "+loginBase+"/{provider}", m.handleLoginRoute)
+	methods := []string{"GET"}
+	if m.formPost {
+		methods = append(methods, "POST")
+	}
+	for _, method := range methods {
+		mux.HandleFunc(method+" "+callbackBase+"/{provider}", m.handleCallbackRoute)
+		mux.HandleFunc(method+" "+callbackExact, m.handleCallbackRoute)
+	}
+	return mux, nil
 }
 
 // LoginHandler returns an http.Handler that initiates login for the provider
@@ -515,10 +743,13 @@ func (m *Manager) CallbackHandler() http.Handler {
 	return http.HandlerFunc(m.handleCallbackRoute)
 }
 
-func (m *Manager) handleLoginRoute(w http.ResponseWriter, r *http.Request) {
+func setNoStore(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
+}
 
+func (m *Manager) handleLoginRoute(w http.ResponseWriter, r *http.Request) {
+	setNoStore(w)
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -538,6 +769,7 @@ func (m *Manager) handleLoginRoute(w http.ResponseWriter, r *http.Request) {
 
 	var cookieSecret string
 	if m.opts.stateCookieName != "" {
+		m.discardPreviousLogin(r)
 		cookieSecret = generateRandomToken()
 		ao.browserBinding = hashBrowserSecret(cookieSecret)
 	}
@@ -549,83 +781,36 @@ func (m *Manager) handleLoginRoute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if cookieSecret != "" {
-		m.setStateCookie(w, cookieSecret)
+		m.setStateCookie(w, session.State, cookieSecret, prov.responseMode)
 	}
 	http.Redirect(w, r, session.AuthURL, http.StatusFound) //nolint:gosec // G710: redirect target is the configured OAuth2 authorization endpoint.
 }
 
 func (m *Manager) handleCallbackRoute(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Pragma", "no-cache")
-
-	if r.Method != http.MethodGet {
+	setNoStore(w)
+	if r.Method != http.MethodGet && (r.Method != http.MethodPost || !m.formPost) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-
-	expectedProvider := providerFromCallbackRequest(r, m.callbackPrefix)
-	q := r.URL.Query()
-	if errCode := q.Get("error"); errCode != "" {
-		// Consume state if present so failed attempts cannot be replayed.
-		provider := expectedProvider
-		if st := q.Get("state"); st != "" {
-			if entry, err := m.opts.stateStore.Consume(r.Context(), st); err == nil && provider == "" {
-				provider = entry.Provider
-			}
-		}
-		if m.opts.stateCookieName != "" {
-			cookies.T(m.opts.stateCookieName).ReadAndClear(w, r)
-		}
-		m.opts.errorHandler(w, r, provider, &AuthorizationError{
-			Provider:    provider,
-			Code:        errCode,
-			Description: q.Get("error_description"),
-			URI:         q.Get("error_uri"),
-		})
-		return
-	}
-
-	state := q.Get("state")
-	code := q.Get("code")
-	if state == "" {
-		m.opts.errorHandler(w, r, expectedProvider, ErrInvalidState)
-		return
-	}
-	if code == "" {
-		_, _ = m.opts.stateStore.Consume(r.Context(), state)
-		m.opts.errorHandler(w, r, expectedProvider, ErrMissingCode)
-		return
-	}
-
-	entry, err := m.opts.stateStore.Consume(r.Context(), state)
+	res, provider, err := m.completeAuthRequest(w, r, providerFromCallbackRequest(r, m.callbackPrefix))
 	if err != nil {
-		m.opts.errorHandler(w, r, expectedProvider, err)
-		return
-	}
-	if expectedProvider != "" && entry.Provider != expectedProvider {
-		m.opts.errorHandler(w, r, expectedProvider, fmt.Errorf("%w: expected %q, got %q", ErrProviderMismatch, expectedProvider, entry.Provider))
-		return
-	}
-	if err := m.verifyBrowserBinding(w, r, entry); err != nil {
-		m.opts.errorHandler(w, r, entry.Provider, err)
-		return
-	}
-
-	res, err := m.exchangeConsumedState(r.Context(), state, code, entry)
-	if err != nil {
-		m.opts.errorHandler(w, r, entry.Provider, err)
+		m.opts.errorHandler(w, r, provider, err)
 		return
 	}
 	m.opts.resultHandler(w, r, res)
 }
 
-func (m *Manager) setStateCookie(w http.ResponseWriter, secret string) {
-	maxAge := int(m.stateTTL.Seconds())
-	if maxAge <= 0 {
-		maxAge = 1
-	}
-	ck := &http.Cookie{ //nolint:gosec // G124: Secure is controlled explicitly by WithInsecureStateCookie for http://127.0.0.1 loopback flows.
-		Value:    secret,
+// A browser has at most one outstanding login per Manager: the binding
+// cookie has a fixed name and its value, "<state digest>.<secret>", names the
+// flow it belongs to. Starting a new login discards the browser's previous
+// pending state, so abandoned or repeated logins neither accumulate cookies
+// nor fill the state store.
+
+func (m *Manager) setStateCookie(w http.ResponseWriter, state, secret string, mode ResponseMode) {
+	maxAge := max(int(m.stateTTL.Seconds()), 1)
+	ck := &http.Cookie{
+		Name:     m.opts.stateCookieName,
+		Value:    stateKey(state) + "." + secret,
 		Path:     "/",
 		MaxAge:   maxAge,
 		Expires:  m.opts.now().Add(m.stateTTL),
@@ -633,19 +818,73 @@ func (m *Manager) setStateCookie(w http.ResponseWriter, secret string) {
 		Secure:   !m.opts.insecureStateCookie,
 		SameSite: http.SameSiteLaxMode,
 	}
-	cookies.T(m.opts.stateCookieName).Set(w, ck)
+	if mode == ResponseModeFormPost {
+		// The callback is a cross-site POST, for which browsers only send
+		// SameSite=None cookies, which must be Secure; NewManager rejects
+		// form_post providers when the cookie is insecure.
+		ck.SameSite = http.SameSiteNoneMode
+		ck.Secure = true
+	}
+	http.SetCookie(w, ck) //nolint:gosec // G124: Secure is controlled explicitly by WithInsecureStateCookie for http://127.0.0.1 loopback flows.
 }
 
-func (m *Manager) verifyBrowserBinding(w http.ResponseWriter, r *http.Request, entry AuthState) error {
+// readStateCookie returns the state digest and secret held in the request's
+// binding cookie, if it has a well formed one.
+func (m *Manager) readStateCookie(r *http.Request) (digest, secret string, ok bool) {
+	if m.opts.stateCookieName == "" {
+		return "", "", false
+	}
+	ck, err := r.Cookie(m.opts.stateCookieName)
+	if err != nil {
+		return "", "", false
+	}
+	digest, secret, ok = strings.Cut(ck.Value, ".")
+	if !ok || !isStateKey(digest) || secret == "" {
+		return "", "", false
+	}
+	return digest, secret, true
+}
+
+// discardPreviousLogin removes the pending state of the browser's previous
+// login, if any, enforcing one outstanding login per browser.
+func (m *Manager) discardPreviousLogin(r *http.Request) {
+	if digest, _, ok := m.readStateCookie(r); ok {
+		m.opts.stateStore.discard(r.Context(), digest)
+	}
+}
+
+// takeStateCookie returns the secret in the binding cookie if it belongs to
+// state, and requests the cookie's removal. A cookie that belongs to a
+// different (newer) login is left in place.
+func (m *Manager) takeStateCookie(w http.ResponseWriter, r *http.Request, state string) (string, bool) {
+	if state == "" {
+		return "", false
+	}
+	digest, secret, ok := m.readStateCookie(r)
+	if !ok || subtle.ConstantTimeCompare([]byte(digest), []byte(stateKey(state))) != 1 {
+		return "", false
+	}
+	// The removal must match the Path used by setStateCookie.
+	http.SetCookie(w, &http.Cookie{ //nolint:gosec // G124: deletes the cookie set by setStateCookie.
+		Name:     m.opts.stateCookieName,
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   !m.opts.insecureStateCookie,
+		SameSite: http.SameSiteLaxMode,
+	})
+	return secret, true
+}
+
+func (m *Manager) verifyBrowserBinding(entry AuthState, secret string, hasSecret bool) error {
 	if entry.BrowserBinding == "" {
 		return nil
 	}
 	if m.opts.stateCookieName == "" {
 		return fmt.Errorf("%w: missing browser state cookie binding", ErrInvalidState)
 	}
-	secret, ok := cookies.T(m.opts.stateCookieName).ReadAndClear(w, r)
-	if !ok || secret == "" {
-		return fmt.Errorf("%w: missing browser state cookie", ErrInvalidState)
+	if !hasSecret || secret == "" {
+		return fmt.Errorf("%w: browser state cookie is missing or belongs to another login", ErrInvalidState)
 	}
 	gotHash := hashBrowserSecret(secret)
 	if subtle.ConstantTimeCompare([]byte(gotHash), []byte(entry.BrowserBinding)) != 1 {
@@ -682,14 +921,14 @@ func (m *Manager) isAllowedRedirect(dest string) bool {
 	if isSameOriginRelative(dest) {
 		return true
 	}
-	if len(m.cfg.AllowedRedirects) == 0 {
+	if len(m.allowedRedirects) == 0 {
 		return false
 	}
 	u, err := url.Parse(dest)
 	if err != nil {
 		return false
 	}
-	for _, allowed := range m.cfg.AllowedRedirects {
+	for _, allowed := range m.allowedRedirects {
 		if isAllowedURL(u, dest, allowed) {
 			return true
 		}
@@ -725,7 +964,10 @@ func isAllowedURL(u *url.URL, target, pattern string) bool {
 	if p.Path == "" || p.Path == "/" {
 		return true
 	}
-	return u.Path == p.Path || strings.HasPrefix(u.Path, strings.TrimSuffix(p.Path, "/")+"/")
+	// Compare cleaned paths so that dot segments cannot escape the prefix.
+	up := path.Clean("/" + u.Path)
+	pp := strings.TrimSuffix(path.Clean("/"+p.Path), "/")
+	return up == pp || strings.HasPrefix(up, pp+"/")
 }
 
 func defaultResultHandler(w http.ResponseWriter, r *http.Request, res *Result) {
@@ -750,6 +992,9 @@ func defaultErrorHandler(w http.ResponseWriter, r *http.Request, provider string
 	case errors.Is(err, ErrUnknownProvider):
 		status = http.StatusNotFound
 		msg = "unknown oauth2 provider"
+	case errors.Is(err, ErrStateStoreFull):
+		status = http.StatusServiceUnavailable
+		msg = "too many pending logins, try again later"
 	case errors.Is(err, ErrInvalidState), errors.Is(err, ErrExpiredState), errors.Is(err, ErrProviderMismatch):
 		msg = "invalid or expired oauth2 state"
 	case errors.Is(err, ErrMissingCode):
@@ -758,6 +1003,9 @@ func defaultErrorHandler(w http.ResponseWriter, r *http.Request, provider string
 		msg = "invalid redirect target"
 	case errors.As(err, &authErr):
 		msg = "authorization failed"
+	case errors.Is(err, ErrInvalidConfig):
+		status = http.StatusInternalServerError
+		msg = "oauth2 configuration error"
 	default:
 		status = http.StatusBadGateway
 		msg = "token exchange failed"

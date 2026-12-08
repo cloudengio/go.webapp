@@ -35,6 +35,11 @@ type mockIDP struct {
 	clientSecret string
 	codes        map[string]issuedCode
 	refreshCount int
+	// tokenForms records the form of every token request.
+	tokenForms []url.Values
+	// verifySecret, if set, replaces the comparison of client_secret
+	// against clientSecret.
+	verifySecret func(secret string) error
 }
 
 type issuedCode struct {
@@ -113,7 +118,16 @@ func (m *mockIDP) checkClientAuth(r *http.Request) (int, string) {
 		}
 		return 0, ""
 	}
-	if r.PostForm.Get("client_id") != m.clientID || r.PostForm.Get("client_secret") != m.clientSecret {
+	if r.PostForm.Get("client_id") != m.clientID {
+		return http.StatusUnauthorized, "invalid client params"
+	}
+	if m.verifySecret != nil {
+		if err := m.verifySecret(r.PostForm.Get("client_secret")); err != nil {
+			return http.StatusUnauthorized, "invalid client secret: " + err.Error()
+		}
+		return 0, ""
+	}
+	if r.PostForm.Get("client_secret") != m.clientSecret {
 		return http.StatusUnauthorized, "invalid client params"
 	}
 	return 0, ""
@@ -124,6 +138,9 @@ func (m *mockIDP) handleToken(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad form", http.StatusBadRequest)
 		return
 	}
+	m.mu.Lock()
+	m.tokenForms = append(m.tokenForms, r.PostForm)
+	m.mu.Unlock()
 	if status, msg := m.checkClientAuth(r); status != 0 {
 		http.Error(w, msg, status)
 		return
@@ -319,7 +336,7 @@ func TestMultiProviderServerFlow(t *testing.T) {
 		},
 	}
 
-	mgr, err := oauth2.NewManager(cfg,
+	mgr, err := oauth2.NewManager(t.Context(), cfg,
 		oauth2.WithInsecureStateCookie(true),
 		oauth2.WithResultHandler(func(w http.ResponseWriter, _ *http.Request, res *oauth2.Result) {
 			mu.Lock()
@@ -432,7 +449,7 @@ func TestSecurityStateMixupCookieAndErrorCallback(t *testing.T) {
 	googleIDP := newMockIDP(t, "g-id", "g-secret", true, false)
 	schwabIDP := newMockIDP(t, "s-id", "s-secret", false, true)
 
-	mgr, err := oauth2.NewManager(oauth2.Config{
+	mgr, err := oauth2.NewManager(t.Context(), oauth2.Config{
 		RedirectBaseURL: "http://127.0.0.1:8080",
 		Providers: map[string]oauth2.ProviderConfig{
 			"google": {
@@ -516,7 +533,7 @@ func TestEphemeralCLILoopbackFlow(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	mgr, err = oauth2.NewManager(oauth2.Config{
+	mgr, err = oauth2.NewManager(t.Context(), oauth2.Config{
 		Providers: map[string]oauth2.ProviderConfig{
 			"google": {
 				Provider:     "google",
