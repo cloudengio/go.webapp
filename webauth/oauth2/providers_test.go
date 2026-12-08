@@ -171,6 +171,16 @@ func postCallback(h http.Handler, provider string, form url.Values, ck *http.Coo
 	return rec
 }
 
+// assertFormPostCookieRemoved checks that a form_post binding cookie is
+// removed with the attributes it was set with.
+func assertFormPostCookieRemoved(t *testing.T, removed []*http.Cookie) {
+	t.Helper()
+	if len(removed) != 1 || removed[0].MaxAge >= 0 ||
+		removed[0].SameSite != http.SameSiteNoneMode || !removed[0].Secure || removed[0].Path != "/" {
+		t.Errorf("form_post binding cookie removal: %+v", removed)
+	}
+}
+
 func TestFormPostCallback(t *testing.T) {
 	idp := newMockIDP(t, "cid", "secret", true, false)
 	var (
@@ -189,9 +199,11 @@ func TestFormPostCallback(t *testing.T) {
 	}
 	code, state := codeFor(t, authURL.String())
 	form := url.Values{"code": {code}, "state": {state}, "user": {`{"name":{"firstName":"A"}}`}}
-	if rec := postCallback(h, "fp", form, ck); rec.Code != http.StatusOK {
+	rec := postCallback(h, "fp", form, ck)
+	if rec.Code != http.StatusOK {
 		t.Fatalf("form_post callback: status %d: %s", rec.Code, rec.Body.String())
 	}
+	assertFormPostCookieRemoved(t, rec.Result().Cookies())
 	if result == nil || result.Token.AccessToken != "access-1" || result.CallbackValues.Get("user") == "" {
 		t.Fatalf("unexpected result %+v", result)
 	}
@@ -413,6 +425,43 @@ providers:
 	// A static secret in the client_key entry conflicts with the generated one.
 	if _, err := oauth2.NewManager(newCtx([]byte("static")), cfg); !errors.Is(err, oauth2.ErrInvalidConfig) {
 		t.Errorf("client_key token with client_secret_jwt: got %v, want ErrInvalidConfig", err)
+	}
+
+	// A client_secret_jwt in a custom preset is inherited by a provider
+	// that sets only client_key.
+	cfg, err = oauth2.ParseYAML(fmt.Appendf(nil, `
+presets:
+  corp-apple:
+    provider: apple
+    auth_url: %[1]s/authorize
+    token_url: %[1]s/token
+    client_secret_jwt:
+      key: {key_id: apple-key}
+      kid: ABC123DEFG
+      issuer: TEAM123456
+      ttl: 15m
+providers:
+  apple:
+    provider: corp-apple
+    client_key: {key_id: apple-client}
+`, idp.server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err = oauth2.NewManager(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err = mgr.BeginAuth(ctx, "apple", oauth2.WithRedirectURL("https://app.example/cb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, state = codeFor(t, sess.AuthURL)
+	if _, err := mgr.CompleteAuth(ctx, state, code, "apple"); err != nil {
+		t.Fatalf("inherited client_secret_jwt: %v", err)
+	}
+	if len(secrets) != 2 {
+		t.Errorf("got %d verified client secret JWTs, want 2", len(secrets))
 	}
 }
 

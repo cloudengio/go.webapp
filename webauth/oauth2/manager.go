@@ -808,12 +808,19 @@ func (m *Manager) handleCallbackRoute(w http.ResponseWriter, r *http.Request) {
 
 func (m *Manager) setStateCookie(w http.ResponseWriter, state, secret string, mode ResponseMode) {
 	maxAge := max(int(m.stateTTL.Seconds()), 1)
-	ck := &http.Cookie{
+	ck := m.stateCookie(stateKey(state)+"."+secret, maxAge, mode) //nolint:gosec // G124: Secure is controlled explicitly by WithInsecureStateCookie for http://127.0.0.1 loopback flows.
+	ck.Expires = m.opts.now().Add(m.stateTTL)
+	http.SetCookie(w, ck)
+}
+
+// stateCookie returns the binding cookie with the attributes used both to
+// set it and to remove it.
+func (m *Manager) stateCookie(value string, maxAge int, mode ResponseMode) *http.Cookie {
+	ck := &http.Cookie{ //nolint:gosec // G124: Secure is controlled explicitly by WithInsecureStateCookie for http://127.0.0.1 loopback flows.
 		Name:     m.opts.stateCookieName,
-		Value:    stateKey(state) + "." + secret,
+		Value:    value,
 		Path:     "/",
 		MaxAge:   maxAge,
-		Expires:  m.opts.now().Add(m.stateTTL),
 		HttpOnly: true,
 		Secure:   !m.opts.insecureStateCookie,
 		SameSite: http.SameSiteLaxMode,
@@ -825,7 +832,7 @@ func (m *Manager) setStateCookie(w http.ResponseWriter, state, secret string, mo
 		ck.SameSite = http.SameSiteNoneMode
 		ck.Secure = true
 	}
-	http.SetCookie(w, ck) //nolint:gosec // G124: Secure is controlled explicitly by WithInsecureStateCookie for http://127.0.0.1 loopback flows.
+	return ck
 }
 
 // readStateCookie returns the state digest and secret held in the request's
@@ -864,15 +871,13 @@ func (m *Manager) takeStateCookie(w http.ResponseWriter, r *http.Request, state 
 	if !ok || subtle.ConstantTimeCompare([]byte(digest), []byte(stateKey(state))) != 1 {
 		return "", false
 	}
-	// The removal must match the Path used by setStateCookie.
-	http.SetCookie(w, &http.Cookie{ //nolint:gosec // G124: deletes the cookie set by setStateCookie.
-		Name:     m.opts.stateCookieName,
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-		Secure:   !m.opts.insecureStateCookie,
-		SameSite: http.SameSiteLaxMode,
-	})
+	// The removal matches the attributes used by setStateCookie: form_post
+	// callbacks are POSTs and their cookie is SameSite=None.
+	mode := ResponseModeQuery
+	if r.Method == http.MethodPost && !m.opts.insecureStateCookie {
+		mode = ResponseModeFormPost
+	}
+	http.SetCookie(w, m.stateCookie("", -1, mode))
 	return secret, true
 }
 

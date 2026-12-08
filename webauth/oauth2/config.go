@@ -743,9 +743,9 @@ func mergeProviderConfig(base, override ProviderConfig) ProviderConfig {
 		out.ClientID = ""
 		out.ClientSecret = ""
 		out.ClientSecretKey = nil
-		if override.ClientSecretJWT == nil {
-			out.ClientSecretJWT = nil
-		}
+		// An inherited client_secret_jwt is kept: the client_key entry may
+		// supply only the client_id, and bindProvider rejects one that also
+		// holds a static secret.
 	}
 	if override.ClientID != "" {
 		out.ClientID = override.ClientID

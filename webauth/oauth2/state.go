@@ -316,9 +316,11 @@ func (b *objfsBackend) isNotExist(err error) bool {
 }
 
 func (b *objfsBackend) deleteAll(ctx context.Context) error {
+	// Holding ensureMu prevents a concurrent save from re-creating the
+	// prefix, and marking it as ensured, while it is being deleted.
 	b.ensureMu.Lock()
+	defer b.ensureMu.Unlock()
 	b.ensured = false
-	b.ensureMu.Unlock()
 	return b.objfs.DeleteAll(ctx, b.prefix)
 }
 

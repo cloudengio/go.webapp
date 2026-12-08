@@ -70,7 +70,7 @@ func (t *tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (t *tokenTransport) isTokenRequest(req *http.Request) bool {
-	if req.Method != http.MethodPost || req.Body == nil || req.URL.String() != t.tokenURL {
+	if req.Method != http.MethodPost || req.Body == nil || req.URL == nil || req.URL.String() != t.tokenURL {
 		return false
 	}
 	mt, _, err := mime.ParseMediaType(req.Header.Get("Content-Type"))
