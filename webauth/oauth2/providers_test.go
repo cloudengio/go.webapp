@@ -5,6 +5,7 @@
 package oauth2_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -622,7 +623,14 @@ client_secret: cli-client-secret
 	}
 	assertKeyInfoCreds(t, kiNamed, "alice", "schwab-oauth", "cli-client-id", "cli-client-secret")
 
-	if _, err := (oauth2.ClientCredentialsConfig{ClientSecret: "only"}).KeyInfo("alice"); !errors.Is(err, oauth2.ErrInvalidConfig) {
+	// The key infos hold their own copies of the secret.
+	creds.Clear()
+	if want := make([]byte, len("cli-client-secret")); !bytes.Equal(creds.ClientSecret, want) {
+		t.Errorf("Clear did not zero the client secret: %q", []byte(creds.ClientSecret))
+	}
+	assertKeyInfoCreds(t, kiNamed, "alice", "schwab-oauth", "cli-client-id", "cli-client-secret")
+
+	if _, err := (oauth2.ClientCredentialsConfig{ClientSecret: keys.TokenBytes("only")}).KeyInfo("alice"); !errors.Is(err, oauth2.ErrInvalidConfig) {
 		t.Errorf("expected ErrInvalidConfig for missing client_id, got %v", err)
 	}
 }

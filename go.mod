@@ -4,13 +4,13 @@ go 1.27.0
 
 require (
 	cloudeng.io/cicd v0.0.0-20261123235553-076c9b54dc11
-	cloudeng.io/cmdutil v0.0.0-20261207162947-d9f98b2bf7c9
+	cloudeng.io/cmdutil v0.0.0-20261210163815-31be6c26f71c
 	cloudeng.io/errors v0.0.14-0.20260312171538-61fcde6ce278
 	cloudeng.io/file v0.0.0-20261207162947-d9f98b2bf7c9
 	cloudeng.io/io v0.0.0-20261123235553-076c9b54dc11
 	cloudeng.io/logging v0.0.0-20261207162947-d9f98b2bf7c9
 	cloudeng.io/net v0.0.0-20261207162947-d9f98b2bf7c9
-	cloudeng.io/os v0.0.0-20261123235553-076c9b54dc11
+	cloudeng.io/os v0.0.0-20261209042949-c0f7249fdd54
 	cloudeng.io/sync v0.0.12-0.20261112002641-3f0b5fb85a24
 	cloudeng.io/text v0.0.16-0.20260624171915-da98fe9dec2b
 	cloudeng.io/webapi/operations v0.0.0-20261118154010-79baf546cb2a
@@ -30,8 +30,8 @@ require (
 
 require (
 	cloudeng.io/algo v0.0.0-20261207162947-d9f98b2bf7c9 // indirect
-	cloudeng.io/sys v0.0.0-20261207162947-d9f98b2bf7c9 // indirect
-	cloudeng.io/types v0.0.0-20261207162947-d9f98b2bf7c9 // indirect
+	cloudeng.io/sys v0.0.0-20261209042949-c0f7249fdd54 // indirect
+	cloudeng.io/types v0.0.0-20261209042949-c0f7249fdd54 // indirect
 	github.com/fxamacker/cbor/v2 v2.10.0 // indirect
 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
 	github.com/go-webauthn/x v0.4.1 // indirect

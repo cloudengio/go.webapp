@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -40,9 +41,15 @@ type ClientKeyExtra struct {
 // CLIs that accept or store an OAuth 2.0 client_id and client_secret pair
 // and convert it into a keys.Info entry.
 type ClientCredentialsConfig struct {
-	KeyID        string `yaml:"key_id,omitempty" json:"key_id,omitempty" doc:"optional key_id for keys.Info; defaults to client_id when empty"`
-	ClientID     string `yaml:"client_id" json:"client_id" doc:"OAuth2 client ID"`
-	ClientSecret string `yaml:"client_secret,omitempty" json:"client_secret,omitempty" doc:"OAuth2 client secret (optional for public PKCE clients)"`
+	KeyID        string          `yaml:"key_id,omitempty" json:"key_id,omitempty" doc:"optional key_id for keys.Info; defaults to client_id when empty"`
+	ClientID     string          `yaml:"client_id" json:"client_id" doc:"OAuth2 client ID"`
+	ClientSecret keys.TokenBytes `yaml:"client_secret,omitempty" json:"client_secret,omitempty" doc:"OAuth2 client secret (optional for public PKCE clients)"`
+}
+
+// Clear zeros ClientSecret. Callers should call Clear, typically using a
+// defer statement, once the credentials are no longer needed.
+func (c ClientCredentialsConfig) Clear() {
+	c.ClientSecret.Clear()
 }
 
 // Validate checks that ClientID is non-empty.
@@ -55,10 +62,7 @@ func (c ClientCredentialsConfig) Validate() error {
 
 // String redacts ClientSecret while formatting ClientCredentialsConfig.
 func (c ClientCredentialsConfig) String() string {
-	secret := ""
-	if c.ClientSecret != "" {
-		secret = "****"
-	}
+	secret := c.ClientSecret.String()
 	if c.KeyID != "" {
 		return fmt.Sprintf("key_id=%s client_id=%s client_secret=%s", c.KeyID, c.ClientID, secret)
 	}
@@ -74,7 +78,8 @@ func (c ClientCredentialsConfig) KeyInfo(user string) (keys.Info, error) {
 
 // KeyInfoWithID creates a keys.Info for user and keyID (falling back to
 // ClientID when keyID is empty) holding ClientID in extra (ClientKeyExtra)
-// and ClientSecret as the token.
+// and ClientSecret as the token. The returned Info holds its own copy of
+// ClientSecret, so c may be cleared independently of it.
 func (c ClientCredentialsConfig) KeyInfoWithID(user, keyID string) (keys.Info, error) {
 	if err := c.Validate(); err != nil {
 		return keys.Info{}, err
@@ -85,8 +90,10 @@ func (c ClientCredentialsConfig) KeyInfoWithID(user, keyID string) (keys.Info, e
 		id = cid
 	}
 	var secret []byte
-	if c.ClientSecret != "" {
-		secret = []byte(c.ClientSecret)
+	if len(c.ClientSecret) > 0 {
+		// NewClientKeyInfo zeroes its input, so pass a copy to leave
+		// c.ClientSecret intact for the caller to clear.
+		secret = slices.Clone(c.ClientSecret)
 	}
 	return NewClientKeyInfo(user, id, cid, secret), nil
 }
