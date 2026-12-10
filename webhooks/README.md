@@ -14,6 +14,13 @@ const (
 )
 ```
 
+### DefaultMaxMonitors
+```go
+const DefaultMaxMonitors = 4
+```
+DefaultMaxMonitors is the number of concurrent monitors admitted when
+WithMaxMonitors is not used.
+
 
 
 ## Variables
@@ -87,15 +94,18 @@ the signature in the specified header of the HTTP request.
 ### Type Config
 ```go
 type Config struct {
-	DeliveryPath    string            `yaml:"delivery_path" doc:"path to receive webhooks on"`
-	RelayPath       string            `yaml:"relay_path" doc:"path to read relay payloads from"`
-	MaxPayloadSize  cmdyaml.ByteSize  `yaml:"max_payload_size" doc:"maximum allowed payload size for incoming webhook requests in bytes, e.g. 1048576 for 1MB"`
-	MaxQueueSize    int               `yaml:"max_queue_size" doc:"maximum number of payloads to hold in the queue for processing, leave empty for default"`
-	ExclusiveReads  bool              `yaml:"exclusive_reads" doc:"if true, at most one long poll reader is admitted at a time and concurrent readers are rejected with 409 Conflict"`
-	Sessions        bool              `yaml:"sessions,omitempty" doc:"if true, webhooks that are part of the same session are relayed to the same long poll reader"`
-	SessionTimeout  time.Duration     `yaml:"session_timeout,omitempty" doc:"if sessions are enabled, how long a session may go without a webhook before it is ended, leave empty for no timeout"`
-	Service         string            `yaml:"service" doc:"type of webhook to serve, e.g. github-workflow, etc."`
-	ServiceSpecific *cmdyaml.Deferred `yaml:"service_specific" doc:"additional details specific to the type of webhook being served, leave empty for default"`
+	DeliveryPath     string            `yaml:"delivery_path" doc:"path to receive webhooks on"`
+	RelayPath        string            `yaml:"relay_path" doc:"path to read relay payloads from"`
+	MonitorPath      string            `yaml:"monitor_path,omitempty" doc:"optional path to monitor relayed payloads without consuming them, add mode=consumed to see only those that are read; monitors are sent every payload so this path needs the same access control as relay_path"`
+	MaxMonitors      int               `yaml:"max_monitors,omitempty" doc:"maximum number of concurrent monitors, leave empty for the default of 4, or negative for no limit"`
+	MonitorQueueSize int               `yaml:"monitor_queue_size,omitempty" doc:"number of payloads to buffer for each monitor, leave empty to use max_queue_size"`
+	MaxPayloadSize   cmdyaml.ByteSize  `yaml:"max_payload_size" doc:"maximum allowed payload size for incoming webhook requests in bytes, e.g. 1048576 for 1MB"`
+	MaxQueueSize     int               `yaml:"max_queue_size" doc:"maximum number of payloads to hold in the queue for processing, leave empty for default"`
+	ExclusiveReads   bool              `yaml:"exclusive_reads" doc:"if true, at most one long poll reader is admitted at a time and concurrent readers are rejected with 409 Conflict"`
+	Sessions         bool              `yaml:"sessions,omitempty" doc:"if true, webhooks that are part of the same session are relayed to the same long poll reader"`
+	SessionTimeout   time.Duration     `yaml:"session_timeout,omitempty" doc:"if sessions are enabled, how long a session may go without a webhook before it is ended, leave empty for no timeout"`
+	Service          string            `yaml:"service" doc:"type of webhook to serve, e.g. github-workflow, etc."`
+	ServiceSpecific  *cmdyaml.Deferred `yaml:"service_specific" doc:"additional details specific to the type of webhook being served, leave empty for default"`
 }
 ```
 Config represents the configuration for a webhook server.
@@ -120,7 +130,8 @@ func (c *Config) UnmarshalYAML(node *yaml.Node) error
 ```go
 func (c Config) Validate() error
 ```
-Validate reports whether sessions are enabled for a service without them.
+Validate reports whether sessions are enabled for a service without them,
+or whether monitor_path is the same as delivery_path or relay_path.
 
 
 
@@ -134,6 +145,39 @@ type Delivery struct {
 }
 ```
 Delivery is a webhook as it is sent to a reader, one per line.
+
+
+### Type MonitorMode
+```go
+type MonitorMode int
+```
+MonitorMode selects which webhooks a monitor is sent, see
+Relay.MonitorWebhooks. A monitor chooses its mode with the mode query
+parameter, whose values are given by MonitorMode.String.
+
+### Constants
+### MonitorReceived, MonitorConsumed
+```go
+const (
+	// MonitorReceived sends a monitor every webhook that the relay accepts,
+	// whether or not a reader ever consumes it. It is the default.
+	MonitorReceived MonitorMode = iota
+	// MonitorConsumed sends a monitor only the webhooks that have been sent
+	// to a reader, as they are sent.
+	MonitorConsumed
+)
+```
+
+
+
+### Methods
+
+```go
+func (m MonitorMode) String() string
+```
+String returns the value of the mode query parameter for m.
+
+
 
 
 ### Type Option
@@ -162,8 +206,9 @@ func WithExclusiveReads(exclusive bool) Option
 WithExclusiveReads configures the long-poll endpoint to admit at most one
 reader at a time. While a reader is waiting for, or receiving, a delivery
 any additional long-poll request is rejected immediately with 409 Conflict
-rather than competing for deliveries. The default is to allow any number of
-concurrent readers, with each delivery going to exactly one of them.
+rather than competing for deliveries. The default is to allow any number
+of concurrent readers, with each delivery going to exactly one of them.
+Passive monitors using MonitorWebhooks are not affected.
 
 
 ```go
@@ -200,10 +245,28 @@ WithLogger sets the logger for the Relay.
 
 
 ```go
+func WithMaxMonitors(n int) Option
+```
+WithMaxMonitors limits the number of concurrent monitors admitted by
+MonitorWebhooks. When n monitors are already connected, additional monitor
+requests are rejected with 429 Too Many Requests. When n is 0, which is the
+default, DefaultMaxMonitors is used, and when n < 0 any number of monitors
+is admitted. Each monitor has a buffer of its own, see WithMonitorQueueSize.
+
+
+```go
 func WithMaxPayloadSize(size int64) Option
 ```
 WithMaxPayloadSize sets the maximum allowed payload size for incoming
 webhook requests.
+
+
+```go
+func WithMonitorQueueSize(size int64) Option
+```
+WithMonitorQueueSize sets the size of each monitor's buffer. When it is
+full the oldest webhook is dropped for that monitor only. When size <= 0,
+the default, the relay's queue size is used.
 
 
 ```go
@@ -284,6 +347,44 @@ Handler returns an http.HandlerFunc that routes requests to the appropriate
 handler based on the URL path. It expects the webhook endpoint to be at
 deliveryPath and the wait endpoint to be at relayPath. Requests to other
 paths will receive a 404 Not Found response.
+
+
+```go
+func (r *Relay) HandlerWithMonitor(deliveryPath, relayPath, monitorPath string) func(w http.ResponseWriter, req *http.Request)
+```
+HandlerWithMonitor returns an http.HandlerFunc that routes requests to
+deliveryPath, relayPath, and, when it is not empty, monitorPath, see
+MonitorWebhooks. Requests to other paths receive a 404 Not Found response.
+The paths should differ; if they do not, deliveryPath takes precedence over
+relayPath, which takes precedence over monitorPath.
+
+
+```go
+func (r *Relay) MonitorHandler() http.Handler
+```
+MonitorHandler returns an http.Handler that serves the non-consuming monitor
+streaming endpoint.
+
+
+```go
+func (r *Relay) MonitorWebhooks(w http.ResponseWriter, req *http.Request)
+```
+MonitorWebhooks streams webhooks to a monitor without consuming them:
+it does not take them from the readers of WaitForWebhook, is not counted as
+a read, and is admitted when WithExclusiveReads is enabled. Each webhook
+is written as a Delivery on a line of its own until the request ends or the
+relay stops.
+
+The mode query parameter chooses which webhooks are sent, see MonitorMode:
+mode=received, the default, sends every webhook that is relayed, whether or
+not it is ever consumed, and mode=consumed sends only those that have been
+sent to a reader. Any other mode is rejected with 400 Bad Request.
+
+A monitor that falls behind loses its oldest webhooks, see
+WithMonitorQueueSize, and once the limit set by WithMaxMonitors is reached
+further monitors are rejected with 429 Too Many Requests. A monitor is sent
+every payload, so its endpoint needs the same access control as the one for
+WaitForWebhook.
 
 
 ```go

@@ -17,16 +17,18 @@ import (
 
 // Config represents the configuration for a webhook server.
 type Config struct {
-	DeliveryPath    string            `yaml:"delivery_path" doc:"path to receive webhooks on"`
-	RelayPath       string            `yaml:"relay_path" doc:"path to read relay payloads from"`
-	MonitorPath     string            `yaml:"monitor_path,omitempty" doc:"optional path to monitor relayed payloads without consuming them"`
-	MaxPayloadSize  cmdyaml.ByteSize  `yaml:"max_payload_size" doc:"maximum allowed payload size for incoming webhook requests in bytes, e.g. 1048576 for 1MB"`
-	MaxQueueSize    int               `yaml:"max_queue_size" doc:"maximum number of payloads to hold in the queue for processing, leave empty for default"`
-	ExclusiveReads  bool              `yaml:"exclusive_reads" doc:"if true, at most one long poll reader is admitted at a time and concurrent readers are rejected with 409 Conflict"`
-	Sessions        bool              `yaml:"sessions,omitempty" doc:"if true, webhooks that are part of the same session are relayed to the same long poll reader"`
-	SessionTimeout  time.Duration     `yaml:"session_timeout,omitempty" doc:"if sessions are enabled, how long a session may go without a webhook before it is ended, leave empty for no timeout"`
-	Service         string            `yaml:"service" doc:"type of webhook to serve, e.g. github-workflow, etc."`
-	ServiceSpecific *cmdyaml.Deferred `yaml:"service_specific" doc:"additional details specific to the type of webhook being served, leave empty for default"`
+	DeliveryPath     string            `yaml:"delivery_path" doc:"path to receive webhooks on"`
+	RelayPath        string            `yaml:"relay_path" doc:"path to read relay payloads from"`
+	MonitorPath      string            `yaml:"monitor_path,omitempty" doc:"optional path to monitor relayed payloads without consuming them, add mode=consumed to see only those that are read; monitors are sent every payload so this path needs the same access control as relay_path"`
+	MaxMonitors      int               `yaml:"max_monitors,omitempty" doc:"maximum number of concurrent monitors, leave empty for the default of 4, or negative for no limit"`
+	MonitorQueueSize int               `yaml:"monitor_queue_size,omitempty" doc:"number of payloads to buffer for each monitor, leave empty to use max_queue_size"`
+	MaxPayloadSize   cmdyaml.ByteSize  `yaml:"max_payload_size" doc:"maximum allowed payload size for incoming webhook requests in bytes, e.g. 1048576 for 1MB"`
+	MaxQueueSize     int               `yaml:"max_queue_size" doc:"maximum number of payloads to hold in the queue for processing, leave empty for default"`
+	ExclusiveReads   bool              `yaml:"exclusive_reads" doc:"if true, at most one long poll reader is admitted at a time and concurrent readers are rejected with 409 Conflict"`
+	Sessions         bool              `yaml:"sessions,omitempty" doc:"if true, webhooks that are part of the same session are relayed to the same long poll reader"`
+	SessionTimeout   time.Duration     `yaml:"session_timeout,omitempty" doc:"if sessions are enabled, how long a session may go without a webhook before it is ended, leave empty for no timeout"`
+	Service          string            `yaml:"service" doc:"type of webhook to serve, e.g. github-workflow, etc."`
+	ServiceSpecific  *cmdyaml.Deferred `yaml:"service_specific" doc:"additional details specific to the type of webhook being served, leave empty for default"`
 }
 
 func (c *Config) UnmarshalYAML(node *yaml.Node) error {
@@ -70,6 +72,8 @@ func (c Config) Options() []Option {
 		WithQueueSize(int64(c.MaxQueueSize)),
 		WithMaxPayloadSize(int64(c.MaxPayloadSize)),
 		WithExclusiveReads(c.ExclusiveReads),
+		WithMaxMonitors(c.MaxMonitors),
+		WithMonitorQueueSize(int64(c.MonitorQueueSize)),
 	}
 	if c.Sessions {
 		if key := sessionKeyFor(c.Service); key != nil {
@@ -79,10 +83,14 @@ func (c Config) Options() []Option {
 	return opts
 }
 
-// Validate reports whether sessions are enabled for a service without them.
+// Validate reports whether sessions are enabled for a service without them,
+// or whether monitor_path is the same as delivery_path or relay_path.
 func (c Config) Validate() error {
 	if c.Sessions && sessionKeyFor(c.Service) == nil {
 		return fmt.Errorf("sessions are not supported by service %q", c.Service)
+	}
+	if c.MonitorPath != "" && (c.MonitorPath == c.DeliveryPath || c.MonitorPath == c.RelayPath) {
+		return fmt.Errorf("monitor_path %q must differ from delivery_path and relay_path", c.MonitorPath)
 	}
 	return nil
 }

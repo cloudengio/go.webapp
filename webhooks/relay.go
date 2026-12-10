@@ -148,18 +148,20 @@ func WithExclusiveReads(exclusive bool) Option {
 	}
 }
 
-// WithMaxMonitors limits the number of concurrent non-consuming monitors
-// admitted by MonitorWebhooks. When n > 0 and n monitors are already connected,
-// additional monitor requests are rejected with 429 Too Many Requests. When
-// n <= 0 (the default), any number of monitors is allowed.
+// WithMaxMonitors limits the number of concurrent monitors admitted by
+// MonitorWebhooks. When n monitors are already connected, additional monitor
+// requests are rejected with 429 Too Many Requests. When n is 0, which is the
+// default, DefaultMaxMonitors is used, and when n < 0 any number of monitors is
+// admitted. Each monitor has a buffer of its own, see WithMonitorQueueSize.
 func WithMaxMonitors(n int) Option {
 	return func(opts *options) {
 		opts.maxMonitors = n
 	}
 }
 
-// WithMonitorQueueSize sets the per-monitor buffer size for non-consuming
-// monitors. When size <= 0 (the default), the relay's queue size is used.
+// WithMonitorQueueSize sets the size of each monitor's buffer. When it is full
+// the oldest webhook is dropped for that monitor only. When size <= 0, the
+// default, the relay's queue size is used.
 func WithMonitorQueueSize(size int64) Option {
 	return func(opts *options) {
 		opts.monitorQueueSize = size
@@ -240,6 +242,9 @@ func NewRelay(ctx context.Context, validator Validator, opts ...Option) *Relay {
 	}
 	if options.readCounter == nil {
 		options.readCounter = noopCounter
+	}
+	if options.maxMonitors == 0 {
+		options.maxMonitors = DefaultMaxMonitors
 	}
 	if options.jsonSyntaxErrorCounter == nil {
 		options.jsonSyntaxErrorCounter = noopCounter
@@ -385,14 +390,29 @@ func (r *Relay) WaitForWebhook(w http.ResponseWriter, req *http.Request) {
 	r.serve(w, req, stream)
 }
 
-// MonitorWebhooks streams relayed webhooks to a non-consuming monitor without
-// removing them from the consumer queue or competing with WaitForWebhook
-// readers (including when WithExclusiveReads is enabled). Each delivery is
-// written as a JSON Delivery on a line of its own until the request ends or
-// the relay stops.
+// MonitorWebhooks streams webhooks to a monitor without consuming them: it does
+// not take them from the readers of WaitForWebhook, is not counted as a read,
+// and is admitted when WithExclusiveReads is enabled. Each webhook is written as
+// a Delivery on a line of its own until the request ends or the relay stops.
+//
+// The mode query parameter chooses which webhooks are sent, see MonitorMode:
+// mode=received, the default, sends every webhook that is relayed, whether or
+// not it is ever consumed, and mode=consumed sends only those that have been
+// sent to a reader. Any other mode is rejected with 400 Bad Request.
+//
+// A monitor that falls behind loses its oldest webhooks, see
+// WithMonitorQueueSize, and once the limit set by WithMaxMonitors is reached
+// further monitors are rejected with 429 Too Many Requests. A monitor is sent
+// every payload, so its endpoint needs the same access control as the one for
+// WaitForWebhook.
 func (r *Relay) MonitorWebhooks(w http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	mode, err := monitorModeFor(req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -400,36 +420,48 @@ func (r *Relay) MonitorWebhooks(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "streaming is not supported: the response cannot be flushed", http.StatusInternalServerError)
 		return
 	}
-	q, admitted := r.router.joinMonitor()
-	if !admitted {
+	monitors := r.router.monitors
+	if !monitors.admit() {
+		r.opts.logger.Info("MonitorWebhooks: rejecting monitor, too many are active")
 		http.Error(w, "too many active monitors", http.StatusTooManyRequests)
 		return
 	}
-	defer r.router.leaveMonitor(q)
+	defer monitors.release()
+
+	// The subscription's context ends with the request, so that the goroutine
+	// that buffers its webhooks does not wait to flush them to a monitor that
+	// is gone. The deferred calls run in reverse order: Unsubscribe, then cancel.
+	ctx, cancel := context.WithCancel(req.Context())
+	defer cancel()
+	ps := monitors.pubsub(mode)
+	sub := ps.Subscribe(ctx, monitors.size)
+	defer ps.Unsubscribe(sub)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
+	r.opts.logger.Debug("MonitorWebhooks: monitor connected", "mode", mode)
 
 	enc := newDeliveryEncoder(w)
 	for {
-		var d delivery
-		var ok bool
 		select {
-		case d, ok = <-q.Out():
-		case <-req.Context().Done():
+		case d, ok := <-sub.C():
+			if !ok {
+				return
+			}
+			if err := encodeDelivery(enc, d); err != nil {
+				r.opts.logger.Debug("MonitorWebhooks: failed to write to monitor", "mode", mode, "err", err)
+				return
+			}
+			flusher.Flush()
+		case <-sub.Done():
+			return
+		case <-ctx.Done():
+			r.opts.logger.Debug("MonitorWebhooks: monitor disconnected", "mode", mode, "err", ctx.Err())
 			return
 		case <-r.router.ctx.Done():
 			return
 		}
-		if !ok {
-			return
-		}
-		if err := encodeDelivery(enc, d); err != nil {
-			r.opts.logger.Info("MonitorWebhooks: failed to write to monitor", "err", err)
-			return
-		}
-		flusher.Flush()
 	}
 }
 
@@ -452,25 +484,19 @@ func (r *Relay) forwardedHeaders(src http.Header) http.Header {
 // DeliveryHandler returns an http.Handler that serves the webhook endpoint
 // for receiving payloads.
 func (r *Relay) DeliveryHandler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		r.ServeWebhook(w, req)
-	})
+	return http.HandlerFunc(r.ServeWebhook)
 }
 
 // PollingHandler returns an http.Handler that serves the wait endpoint for
 // long polling clients to receive payloads.
 func (r *Relay) PollingHandler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		r.WaitForWebhook(w, req)
-	})
+	return http.HandlerFunc(r.WaitForWebhook)
 }
 
 // MonitorHandler returns an http.Handler that serves the non-consuming
 // monitor streaming endpoint.
 func (r *Relay) MonitorHandler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		r.MonitorWebhooks(w, req)
-	})
+	return http.HandlerFunc(r.MonitorWebhooks)
 }
 
 // Handler returns an http.HandlerFunc that routes requests to the appropriate
@@ -482,20 +508,19 @@ func (r *Relay) Handler(deliveryPath, relayPath string) func(w http.ResponseWrit
 }
 
 // HandlerWithMonitor returns an http.HandlerFunc that routes requests to
-// deliveryPath, relayPath, and (when non-empty) monitorPath.
+// deliveryPath, relayPath, and, when it is not empty, monitorPath, see
+// MonitorWebhooks. Requests to other paths receive a 404 Not Found response.
+// The paths should differ; if they do not, deliveryPath takes precedence over
+// relayPath, which takes precedence over monitorPath.
 func (r *Relay) HandlerWithMonitor(deliveryPath, relayPath, monitorPath string) func(w http.ResponseWriter, req *http.Request) {
 	return func(w http.ResponseWriter, req *http.Request) {
-		switch req.URL.Path {
-		case deliveryPath:
+		switch path := req.URL.Path; {
+		case path == deliveryPath:
 			r.ServeWebhook(w, req)
-		case relayPath:
+		case path == relayPath:
 			r.WaitForWebhook(w, req)
-		case monitorPath:
-			if monitorPath != "" {
-				r.MonitorWebhooks(w, req)
-				return
-			}
-			http.NotFound(w, req)
+		case monitorPath != "" && path == monitorPath:
+			r.MonitorWebhooks(w, req)
 		default:
 			http.NotFound(w, req)
 		}

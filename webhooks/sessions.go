@@ -122,7 +122,7 @@ type router struct {
 	policy   SessionPolicy
 	readers  []*sessionReader
 	bound    map[string]*binding // session to its reader
-	monitors []*patterns.FIFO[delivery]
+	monitors *monitors
 }
 
 // binding is the reader that a session is bound to, and when the session last
@@ -139,17 +139,19 @@ func newRouter(ctx context.Context, opts options) *router {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	return &router{
-		ctx:    ctx,
-		cancel: cancel,
-		opts:   opts,
-		shared: patterns.NewFIFO(ctx, int(opts.size), expiryScan(opts)...),
-		policy: policy,
-		bound:  map[string]*binding{},
+		ctx:      ctx,
+		cancel:   cancel,
+		opts:     opts,
+		shared:   patterns.NewFIFO(ctx, int(opts.size), expiryScan(opts)...),
+		policy:   policy,
+		bound:    map[string]*binding{},
+		monitors: newMonitors(opts),
 	}
 }
 
 func (rt *router) Stop(ctx context.Context) {
 	rt.cancel()
+	rt.monitors.close()
 	rt.shared.Stop(ctx)
 }
 
@@ -168,11 +170,19 @@ func (rt *router) expire(now time.Time) {
 }
 
 // route relays d, returning the error, if any, if ctx or the relay's ctx ended
-// before it could be queued.
+// before it could be queued. Monitors of received webhooks are sent d only
+// once it has been queued, so that they do not see a webhook that was not
+// relayed.
 func (rt *router) route(ctx context.Context, d delivery) error {
-	if err := rt.fanOutMonitors(ctx, d); err != nil {
+	if err := rt.queue(ctx, d); err != nil {
 		return err
 	}
+	rt.monitors.received.Publish(d)
+	return nil
+}
+
+// queue queues d for the reader its session is bound to, or the shared queue.
+func (rt *router) queue(ctx context.Context, d delivery) error {
 	if d.session != "" {
 		rt.mu.Lock()
 		if q := rt.bind(d); q != nil {
@@ -183,39 +193,6 @@ func (rt *router) route(ctx context.Context, d delivery) error {
 		rt.mu.Unlock()
 	}
 	return rt.send(ctx, rt.shared, d)
-}
-
-func (rt *router) joinMonitor() (*patterns.FIFO[delivery], bool) {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	if rt.opts.maxMonitors > 0 && len(rt.monitors) >= rt.opts.maxMonitors {
-		return nil, false
-	}
-	size := rt.opts.monitorQueueSize
-	if size <= 0 {
-		size = rt.opts.size
-	}
-	q := patterns.NewFIFO(rt.ctx, int(size), expiryScan(rt.opts)...)
-	rt.monitors = append(rt.monitors, q)
-	return q, true
-}
-
-func (rt *router) leaveMonitor(q *patterns.FIFO[delivery]) {
-	rt.mu.Lock()
-	rt.monitors = slices.DeleteFunc(rt.monitors, func(x *patterns.FIFO[delivery]) bool { return x == q })
-	rt.mu.Unlock()
-	close(q.In())
-}
-
-func (rt *router) fanOutMonitors(ctx context.Context, d delivery) error {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	for _, q := range rt.monitors {
-		if err := rt.send(ctx, q, d); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // send queues d, which a queue always accepts, dropping its oldest delivery if
@@ -363,6 +340,7 @@ func (r *Relay) sendDelivery(ctx context.Context, w http.ResponseWriter, enc *js
 	}
 	r.opts.logger.Info("WaitForWebhook: sent payload to client", "size", len(d.body), "session", d.session, "last", d.last)
 	r.opts.readCounter(ctx)
+	r.router.monitors.consumed.Publish(d)
 	return true
 }
 

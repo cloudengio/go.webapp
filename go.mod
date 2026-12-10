@@ -29,9 +29,9 @@ require (
 )
 
 require (
-	cloudeng.io/algo v0.0.0-20261210184254-6648dfe88c79 // indirect
-	cloudeng.io/sys v0.0.0-20261210184254-6648dfe88c79 // indirect
-	cloudeng.io/types v0.0.0-20261210184254-6648dfe88c79 // indirect
+	cloudeng.io/algo v0.0.0-20261210203704-21556aa4465e // indirect
+	cloudeng.io/sys v0.0.0-20261210203704-21556aa4465e // indirect
+	cloudeng.io/types v0.0.0-20261210203704-21556aa4465e // indirect
 	github.com/fxamacker/cbor/v2 v2.10.0 // indirect
 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
 	github.com/go-webauthn/x v0.4.1 // indirect
