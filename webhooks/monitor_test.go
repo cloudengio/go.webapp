@@ -30,18 +30,18 @@ type streamRecorder struct {
 	pw      *io.PipeWriter
 	started chan struct{}
 	once    sync.Once
-	code    int
+	code    atomic.Int64
 }
 
 func (s *streamRecorder) Header() http.Header { return s.header }
 
 func (s *streamRecorder) WriteHeader(code int) {
-	s.code = code
+	s.code.Store(int64(code))
 	s.once.Do(func() { close(s.started) })
 }
 
 func (s *streamRecorder) Write(p []byte) (int, error) {
-	if s.code == 0 {
+	if s.code.Load() == 0 {
 		s.WriteHeader(http.StatusOK)
 	}
 	return s.pw.Write(p)
@@ -225,8 +225,8 @@ func TestMonitorAdmission(t *testing.T) {
 	// Once the first monitor leaves, a new one is admitted.
 	m1.stop()
 	m2 := startStream(t, monHandler, "/api/monitor?mode=consumed")
-	if m2.rec.code != http.StatusOK {
-		t.Errorf("replacement monitor: got %d, want 200", m2.rec.code)
+	if got := m2.rec.code.Load(); got != http.StatusOK {
+		t.Errorf("replacement monitor: got %d, want 200", got)
 	}
 }
 

@@ -84,13 +84,20 @@ func (c Config) Options() []Option {
 }
 
 // Validate reports whether sessions are enabled for a service without them,
-// or whether monitor_path is the same as delivery_path or relay_path.
+// monitor_path is the same as delivery_path or relay_path, or a queue size is
+// negative.
 func (c Config) Validate() error {
 	if c.Sessions && sessionKeyFor(c.Service) == nil {
 		return fmt.Errorf("sessions are not supported by service %q", c.Service)
 	}
 	if c.MonitorPath != "" && (c.MonitorPath == c.DeliveryPath || c.MonitorPath == c.RelayPath) {
 		return fmt.Errorf("monitor_path %q must differ from delivery_path and relay_path", c.MonitorPath)
+	}
+	if c.MaxQueueSize < 0 {
+		return fmt.Errorf("max_queue_size %d cannot be negative", c.MaxQueueSize)
+	}
+	if c.MonitorQueueSize < 0 {
+		return fmt.Errorf("monitor_queue_size %d cannot be negative", c.MonitorQueueSize)
 	}
 	return nil
 }

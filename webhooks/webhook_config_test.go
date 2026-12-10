@@ -534,8 +534,11 @@ func TestConfigMonitors(t *testing.T) {
 	}{
 		{webhooks.Config{DeliveryPath: "/d", RelayPath: "/r"}, true},
 		{webhooks.Config{DeliveryPath: "/d", RelayPath: "/r", MonitorPath: "/m"}, true},
+		{webhooks.Config{DeliveryPath: "/d", RelayPath: "/r", MonitorPath: "/m", MaxMonitors: -1}, true},
 		{webhooks.Config{DeliveryPath: "/d", RelayPath: "/r", MonitorPath: "/d"}, false},
 		{webhooks.Config{DeliveryPath: "/d", RelayPath: "/r", MonitorPath: "/r"}, false},
+		{webhooks.Config{DeliveryPath: "/d", RelayPath: "/r", MaxQueueSize: -1}, false},
+		{webhooks.Config{DeliveryPath: "/d", RelayPath: "/r", MonitorQueueSize: -1}, false},
 	} {
 		if err := tc.c.Validate(); (err == nil) != tc.ok {
 			t.Errorf("%+v: got %v, want ok %v", tc.c, err, tc.ok)

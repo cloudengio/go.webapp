@@ -131,7 +131,8 @@ func (c *Config) UnmarshalYAML(node *yaml.Node) error
 func (c Config) Validate() error
 ```
 Validate reports whether sessions are enabled for a service without them,
-or whether monitor_path is the same as delivery_path or relay_path.
+monitor_path is the same as delivery_path or relay_path, or a queue size is
+negative.
 
 
 

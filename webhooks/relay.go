@@ -415,9 +415,8 @@ func (r *Relay) MonitorWebhooks(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	flusher, ok := w.(http.Flusher)
+	flusher, ok := requireFlusher(w)
 	if !ok {
-		http.Error(w, "streaming is not supported: the response cannot be flushed", http.StatusInternalServerError)
 		return
 	}
 	monitors := r.router.monitors
@@ -437,12 +436,8 @@ func (r *Relay) MonitorWebhooks(w http.ResponseWriter, req *http.Request) {
 	sub := ps.Subscribe(ctx, monitors.size)
 	defer ps.Unsubscribe(sub)
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
+	enc := startStream(w, flusher)
 	r.opts.logger.Debug("MonitorWebhooks: monitor connected", "mode", mode)
-
-	enc := newDeliveryEncoder(w)
 	for {
 		select {
 		case d, ok := <-sub.C():

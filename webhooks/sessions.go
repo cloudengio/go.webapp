@@ -303,6 +303,22 @@ func newDeliveryEncoder(w io.Writer) *jsontext.Encoder {
 	return jsontext.NewEncoder(w)
 }
 
+func requireFlusher(w http.ResponseWriter) (http.Flusher, bool) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming is not supported: the response cannot be flushed", http.StatusInternalServerError)
+		return nil, false
+	}
+	return flusher, true
+}
+
+func startStream(w http.ResponseWriter, flusher http.Flusher) *jsontext.Encoder {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+	return newDeliveryEncoder(w)
+}
+
 func encodeDelivery(enc *jsontext.Encoder, d delivery) error {
 	return json.MarshalEncode(enc, newDelivery(d), json.Deterministic(true))
 }
@@ -352,8 +368,7 @@ func (r *Relay) serve(w http.ResponseWriter, req *http.Request, stream bool) {
 	var flusher http.Flusher
 	if stream {
 		var ok bool
-		if flusher, ok = w.(http.Flusher); !ok {
-			http.Error(w, "streaming is not supported: the response cannot be flushed", http.StatusInternalServerError)
+		if flusher, ok = requireFlusher(w); !ok {
 			return
 		}
 	}
@@ -364,12 +379,13 @@ func (r *Relay) serve(w http.ResponseWriter, req *http.Request, stream bool) {
 		ownOut = own.queue.Out()
 		defer r.router.leave(own)
 	}
-	w.Header().Set("Content-Type", "application/json")
+	var enc *jsontext.Encoder
 	if stream {
-		w.WriteHeader(http.StatusOK)
-		flusher.Flush()
+		enc = startStream(w, flusher)
+	} else {
+		w.Header().Set("Content-Type", "application/json")
+		enc = newDeliveryEncoder(w)
 	}
-	enc := newDeliveryEncoder(w)
 	for {
 		var d delivery
 		var ok bool
