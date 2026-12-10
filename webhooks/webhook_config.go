@@ -19,6 +19,7 @@ import (
 type Config struct {
 	DeliveryPath    string            `yaml:"delivery_path" doc:"path to receive webhooks on"`
 	RelayPath       string            `yaml:"relay_path" doc:"path to read relay payloads from"`
+	MonitorPath     string            `yaml:"monitor_path,omitempty" doc:"optional path to monitor relayed payloads without consuming them"`
 	MaxPayloadSize  cmdyaml.ByteSize  `yaml:"max_payload_size" doc:"maximum allowed payload size for incoming webhook requests in bytes, e.g. 1048576 for 1MB"`
 	MaxQueueSize    int               `yaml:"max_queue_size" doc:"maximum number of payloads to hold in the queue for processing, leave empty for default"`
 	ExclusiveReads  bool              `yaml:"exclusive_reads" doc:"if true, at most one long poll reader is admitted at a time and concurrent readers are rejected with 409 Conflict"`

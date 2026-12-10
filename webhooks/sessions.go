@@ -114,14 +114,15 @@ type sessionReader struct {
 // session and there is a reader to bind it to, in which case they go to the
 // queue of that reader.
 type router struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	opts    options
-	shared  *patterns.FIFO[delivery]
-	mu      sync.Mutex
-	policy  SessionPolicy
-	readers []*sessionReader
-	bound   map[string]*binding // session to its reader
+	ctx      context.Context
+	cancel   context.CancelFunc
+	opts     options
+	shared   *patterns.FIFO[delivery]
+	mu       sync.Mutex
+	policy   SessionPolicy
+	readers  []*sessionReader
+	bound    map[string]*binding // session to its reader
+	monitors []*patterns.FIFO[delivery]
 }
 
 // binding is the reader that a session is bound to, and when the session last
@@ -169,6 +170,9 @@ func (rt *router) expire(now time.Time) {
 // route relays d, returning the error, if any, if ctx or the relay's ctx ended
 // before it could be queued.
 func (rt *router) route(ctx context.Context, d delivery) error {
+	if err := rt.fanOutMonitors(ctx, d); err != nil {
+		return err
+	}
 	if d.session != "" {
 		rt.mu.Lock()
 		if q := rt.bind(d); q != nil {
@@ -179,6 +183,39 @@ func (rt *router) route(ctx context.Context, d delivery) error {
 		rt.mu.Unlock()
 	}
 	return rt.send(ctx, rt.shared, d)
+}
+
+func (rt *router) joinMonitor() (*patterns.FIFO[delivery], bool) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.opts.maxMonitors > 0 && len(rt.monitors) >= rt.opts.maxMonitors {
+		return nil, false
+	}
+	size := rt.opts.monitorQueueSize
+	if size <= 0 {
+		size = rt.opts.size
+	}
+	q := patterns.NewFIFO(rt.ctx, int(size), expiryScan(rt.opts)...)
+	rt.monitors = append(rt.monitors, q)
+	return q, true
+}
+
+func (rt *router) leaveMonitor(q *patterns.FIFO[delivery]) {
+	rt.mu.Lock()
+	rt.monitors = slices.DeleteFunc(rt.monitors, func(x *patterns.FIFO[delivery]) bool { return x == q })
+	rt.mu.Unlock()
+	close(q.In())
+}
+
+func (rt *router) fanOutMonitors(ctx context.Context, d delivery) error {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	for _, q := range rt.monitors {
+		if err := rt.send(ctx, q, d); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // send queues d, which a queue always accepts, dropping its oldest delivery if
