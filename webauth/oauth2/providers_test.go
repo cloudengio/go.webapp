@@ -5,6 +5,7 @@
 package oauth2_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -26,17 +27,21 @@ import (
 
 	"cloudeng.io/cmdutil/cmdyaml"
 	"cloudeng.io/cmdutil/keys"
-	"cloudeng.io/file"
-	"cloudeng.io/file/localfs"
+	"cloudeng.io/file/objstore"
+	"cloudeng.io/file/objstore/localstore"
 	"cloudeng.io/webapp/webauth/oauth2"
 	xoauth2 "golang.org/x/oauth2"
 	"golang.org/x/oauth2/endpoints"
 	"gopkg.in/yaml.v3"
 )
 
-func newLocalFS(t *testing.T) file.ObjectFS {
+func newLocalStore(t *testing.T) objstore.Store {
 	t.Helper()
-	return localfs.NewRoot(t.TempDir())
+	st, err := localstore.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
 }
 
 func TestPresetsMatchXOAuth2Endpoints(t *testing.T) {
@@ -622,7 +627,14 @@ client_secret: cli-client-secret
 	}
 	assertKeyInfoCreds(t, kiNamed, "alice", "schwab-oauth", "cli-client-id", "cli-client-secret")
 
-	if _, err := (oauth2.ClientCredentialsConfig{ClientSecret: "only"}).KeyInfo("alice"); !errors.Is(err, oauth2.ErrInvalidConfig) {
+	// The key infos hold their own copies of the secret.
+	creds.Clear()
+	if want := make([]byte, len("cli-client-secret")); !bytes.Equal(creds.ClientSecret, want) {
+		t.Errorf("Clear did not zero the client secret: %q", []byte(creds.ClientSecret))
+	}
+	assertKeyInfoCreds(t, kiNamed, "alice", "schwab-oauth", "cli-client-id", "cli-client-secret")
+
+	if _, err := (oauth2.ClientCredentialsConfig{ClientSecret: keys.TokenBytes("only")}).KeyInfo("alice"); !errors.Is(err, oauth2.ErrInvalidConfig) {
 		t.Errorf("expected ErrInvalidConfig for missing client_id, got %v", err)
 	}
 }
@@ -681,14 +693,18 @@ func TestClientSecretKey(t *testing.T) {
 func TestMemoryStateStoreSweepsWhenFull(t *testing.T) {
 	ctx := t.Context()
 	store := oauth2.NewMemoryStateStore(oauth2.WithMaxPendingStates(1))
-	if err := store.Save(ctx, "old", oauth2.AuthState{ExpiresAt: time.Now().Add(-time.Second)}); err != nil {
+	if err := store.Save(ctx, "expiring", oauth2.AuthState{ExpiresAt: time.Now().Add(15 * time.Millisecond)}); err != nil {
 		t.Fatal(err)
 	}
-	// The store is full, but the only entry has expired.
+	if err := store.Save(ctx, "blocked", oauth2.AuthState{ExpiresAt: time.Now().Add(time.Minute)}); !errors.Is(err, oauth2.ErrStateStoreFull) {
+		t.Fatalf("expected ErrStateStoreFull while unexpired, got %v", err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	// The store is full, but the only entry has now expired.
 	if err := store.Save(ctx, "new", oauth2.AuthState{ExpiresAt: time.Now().Add(time.Minute)}); err != nil {
 		t.Fatalf("Save after expiry: %v", err)
 	}
-	if _, err := store.Consume(ctx, "old"); !errors.Is(err, oauth2.ErrInvalidState) {
+	if _, err := store.Consume(ctx, "expiring"); !errors.Is(err, oauth2.ErrInvalidState) {
 		t.Errorf("expired entry not removed: %v", err)
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 
+	"cloudeng.io/file/objstore"
 	"cloudeng.io/webapp/webauth/oauth2"
 )
 
@@ -355,7 +356,7 @@ providers:
 // StateStore cannot then be consumed by another sharing the same storage.
 func TestStateStoreFSSingleUse(t *testing.T) {
 	ctx := t.Context()
-	root := newLocalFS(t)
+	root := newLocalStore(t)
 	a := oauth2.NewStateStore(root, oauth2.WithStatePrefix("s"))
 	b := oauth2.NewStateStore(root, oauth2.WithStatePrefix("s"))
 	for i := range 10 {
@@ -386,3 +387,44 @@ func TestStateStoreFSSingleUse(t *testing.T) {
 		}
 	}
 }
+
+func TestMultiReplicaRequiresGlobalStateStore(t *testing.T) {
+	ctx := t.Context()
+	cfg := oauth2.Config{
+		RedirectBaseURL: "https://app.example.com",
+		State:           oauth2.StateConfig{MultiReplica: true},
+		Providers: map[string]oauth2.ProviderConfig{
+			"g": {Provider: "google", ClientID: "gid"},
+		},
+	}
+
+	// Default memory store has ScopeProcess.
+	if _, err := oauth2.NewManager(ctx, cfg); !errors.Is(err, oauth2.ErrInvalidConfig) {
+		t.Fatalf("memory store with MultiReplica: got %v, want ErrInvalidConfig", err)
+	}
+
+	// Local store has ScopeHost.
+	if _, err := oauth2.NewManager(ctx, cfg, oauth2.WithStateStore(newLocalStore(t))); !errors.Is(err, oauth2.ErrInvalidConfig) {
+		t.Fatalf("localstore with MultiReplica: got %v, want ErrInvalidConfig", err)
+	}
+
+	// Store advertising ScopeGlobal succeeds.
+	globalStore := &scopeOverrideStore{Store: newLocalStore(t), scope: objstore.ScopeGlobal}
+	mgr, err := oauth2.NewManager(ctx, cfg, oauth2.WithStateStore(globalStore))
+	if err != nil {
+		t.Fatalf("global store with MultiReplica: %v", err)
+	}
+	if id, ok := mgr.ClientID("g"); !ok || id != "gid" {
+		t.Errorf("ClientID(g) = (%q, %v), want (%q, true)", id, ok, "gid")
+	}
+	if id, ok := mgr.ClientID("missing"); ok || id != "" {
+		t.Errorf("ClientID(missing) = (%q, %v), want (%q, false)", id, ok, "")
+	}
+}
+
+type scopeOverrideStore struct {
+	objstore.Store
+	scope objstore.Scope
+}
+
+func (s *scopeOverrideStore) Scope() objstore.Scope { return s.scope }
