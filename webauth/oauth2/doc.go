@@ -23,12 +23,12 @@
 //   - Automatic PKCE (S256) by default where supported, with per-provider
 //     opt-out for providers such as Charles Schwab that do not use PKCE.
 //   - Cryptographically random single-use state tokens, stored in memory or
-//     in a cloudeng.io/file.ObjectFS under SHA-256 derived names, with TTL
+//     in a cloudeng.io/file/objstore.Store under SHA-256 derived names with TTL
 //     enforcement, browser-cookie binding (one pending login per browser),
 //     and provider-mixup protection.
 //   - Unified HTTP handlers (login initiation and callback) plus programmatic
-//     BeginAuth/CompleteAuth and token-refresh helpers suitable for CLI login
-//     workflows and web servers alike.
+//     BeginAuth/CompleteAuth and TokenStore/token-refresh helpers suitable for
+//     CLI login workflows and web servers alike.
 //
 // # Configuration
 //
@@ -48,7 +48,8 @@
 //	  browser_binding: true                      # default
 //	  insecure_cookie: false                     # true for http://127.0.0.1 only
 //	  max_pending: 10000                         # default, in-memory store
-//	  prefix: oauth2-states                      # for WithStateFS
+//	  prefix: oauth2-states                      # for WithStateStore
+//	  multi_replica: false                       # require ScopeGlobal state store
 //	presets:                                     # custom presets
 //	  corp-okta:
 //	    provider: okta

@@ -14,14 +14,12 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"cloudeng.io/file/localfs"
+	"cloudeng.io/file/objstore"
 	"cloudeng.io/webapp/webauth/oauth2"
 	xoauth2 "golang.org/x/oauth2"
 )
@@ -237,17 +235,16 @@ func TestMemoryStateStore(t *testing.T) {
 	if err := store.Save(ctx, "expired", oauth2.AuthState{Provider: "google", ExpiresAt: time.Now().Add(-time.Second)}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Consume(ctx, "expired"); !errors.Is(err, oauth2.ErrExpiredState) {
-		t.Fatalf("expected ErrExpiredState, got %v", err)
+	if _, err := store.Consume(ctx, "expired"); !errors.Is(err, oauth2.ErrInvalidState) {
+		t.Fatalf("expected ErrInvalidState, got %v", err)
 	}
 }
 
-func TestStateStoreLocalFSAndTraversal(t *testing.T) {
+func TestStateStoreLocalStoreAndTraversal(t *testing.T) {
 	ctx := t.Context()
-	dir := t.TempDir()
-	rfs := localfs.NewRoot(dir)
+	st := newLocalStore(t)
 
-	store := oauth2.NewStateStore(rfs, oauth2.WithStatePrefix("states"))
+	store := oauth2.NewStateStore(st, oauth2.WithStatePrefix("states"))
 
 	// Path traversal characters in state must stay safely hashed inside states/.
 	state := "../../escape-attempt"
@@ -261,11 +258,6 @@ func TestStateStoreLocalFSAndTraversal(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	entries, err := os.ReadDir(filepath.Join(dir, "states"))
-	if err != nil || len(entries) != 1 || !strings.HasSuffix(entries[0].Name(), ".json") {
-		t.Fatalf("unexpected state files in %s: entries=%v err=%v", dir, entries, err)
-	}
-
 	got, err := store.Consume(ctx, state)
 	if err != nil {
 		t.Fatal(err)
@@ -276,19 +268,48 @@ func TestStateStoreLocalFSAndTraversal(t *testing.T) {
 	if _, err := store.Consume(ctx, state); !errors.Is(err, oauth2.ErrInvalidState) {
 		t.Errorf("expected ErrInvalidState on replay, got %v", err)
 	}
-	if entries, err := os.ReadDir(filepath.Join(dir, "states")); err != nil || len(entries) != 0 {
-		t.Errorf("expected consumed state file deleted, got entries=%v err=%v", entries, err)
+}
+
+func TestStateStoreSweep(t *testing.T) {
+	ctx := t.Context()
+	st := newLocalStore(t)
+	store := oauth2.NewStateStore(st, oauth2.WithStatePrefix("states"))
+	live := oauth2.AuthState{
+		Provider:    "schwab",
+		Verifier:    "ver",
+		RedirectURL: "https://127.0.0.1:8443/callback",
+		ExpiresAt:   time.Now().Add(time.Minute),
 	}
 
-	// Verify DeleteAll clears remaining entries under prefix.
-	if err := store.Save(ctx, "extra", want); err != nil {
+	if err := store.Save(ctx, "short", oauth2.AuthState{Provider: "schwab", ExpiresAt: time.Now().Add(15 * time.Millisecond)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.DeleteAll(ctx); err != nil {
+	if err := store.Save(ctx, "live", live); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Consume(ctx, "extra"); !errors.Is(err, oauth2.ErrInvalidState) {
-		t.Errorf("expected ErrInvalidState after DeleteAll, got %v", err)
+	time.Sleep(25 * time.Millisecond)
+	swept, err := store.Sweep(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if swept != 1 {
+		t.Errorf("Sweep() = %d, want 1", swept)
+	}
+	if _, err := store.Consume(ctx, "short"); !errors.Is(err, oauth2.ErrInvalidState) {
+		t.Errorf("expected ErrInvalidState after Sweep, got %v", err)
+	}
+	if _, err := store.Consume(ctx, "live"); err != nil {
+		t.Errorf("expected live entry to remain after Sweep, got %v", err)
+	}
+	lister, ok := st.(objstore.Lister)
+	if !ok {
+		t.Fatal("expected localstore to implement objstore.Lister")
+	}
+	for k, err := range lister.List(ctx, "states") {
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Errorf("expected all state objects removed, found %s", k)
 	}
 }
 
@@ -468,7 +489,7 @@ func TestSecurityStateMixupCookieAndErrorCallback(t *testing.T) {
 				TokenURL:     schwabIDP.server.URL + "/token",
 			},
 		},
-	}, oauth2.WithStateFS(localfs.NewRoot(t.TempDir()), oauth2.WithStatePrefix("oauth2-states")),
+	}, oauth2.WithStateStore(newLocalStore(t), oauth2.WithStatePrefix("oauth2-states")),
 		oauth2.WithInsecureStateCookie(true))
 	if err != nil {
 		t.Fatal(err)

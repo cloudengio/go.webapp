@@ -18,6 +18,7 @@ import (
 
 	"cloudeng.io/cmdutil/cmdyaml"
 	"cloudeng.io/cmdutil/keys"
+	"cloudeng.io/file/objstore"
 	xoauth2 "golang.org/x/oauth2"
 )
 
@@ -337,9 +338,12 @@ type StateConfig struct {
 	// default in-memory store (defaults to 10000).
 	MaxPending int `yaml:"max_pending,omitempty" json:"max_pending,omitempty" doc:"maximum pending states held in memory; defaults to 10000"`
 
-	// Prefix places state objects under this prefix when states are stored in
-	// a file.ObjectFS (see WithStateFS).
-	Prefix string `yaml:"prefix,omitempty" json:"prefix,omitempty" doc:"prefix for state objects stored in a file.ObjectFS"`
+	// Prefix places state objects under this key prefix in the objstore.Store.
+	Prefix string `yaml:"prefix,omitempty" json:"prefix,omitempty" doc:"key prefix for state objects stored in an objstore.Store"`
+
+	// MultiReplica requires the Manager's StateStore to use an objstore.Store
+	// whose Scope is ScopeGlobal.
+	MultiReplica bool `yaml:"multi_replica,omitempty" json:"multi_replica,omitempty" doc:"require an objstore.Store with ScopeGlobal for multi-replica deployments"`
 }
 
 // Config configures a multi-provider OAuth 2.0 Manager (and defines the YAML
@@ -471,6 +475,11 @@ func (s StateConfig) validate() error {
 	if s.CookieName != "" {
 		if err := validateCookieName(s.CookieName); err != nil {
 			return err
+		}
+	}
+	if pfx := strings.Trim(s.Prefix, "/"); pfx != "" {
+		if err := objstore.ValidateKey(pfx); err != nil {
+			return fmt.Errorf("%w: state.prefix: %w", ErrInvalidConfig, err)
 		}
 	}
 	return nil

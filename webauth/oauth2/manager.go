@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"cloudeng.io/file"
+	"cloudeng.io/file/objstore"
 	"cloudeng.io/logging/ctxlog"
 	xoauth2 "golang.org/x/oauth2"
 )
@@ -100,8 +100,8 @@ type ErrorHandler func(w http.ResponseWriter, r *http.Request, provider string, 
 
 type managerOptions struct {
 	httpClient          *http.Client
+	stateBackend        objstore.Store
 	stateStore          *StateStore
-	stateFS             file.ObjectFS
 	stateStoreOpts      []StateStoreOption
 	customPresets       map[string]ProviderConfig
 	stateCookieName     string
@@ -126,28 +126,18 @@ func WithHTTPClient(client *http.Client) Option {
 	}
 }
 
-// WithStateStore sets the StateStore used to persist single-use authorization
-// states, taking precedence over WithStateFS and WithStateStoreOptions.
-// Defaults to an in-memory StateStore.
-func WithStateStore(store *StateStore) Option {
+// WithStateStore persists single-use authorization states in store,
+// configured by opts and by any WithStateStoreOptions. Defaults to an
+// in-memory objstore.Memory store.
+func WithStateStore(store objstore.Store, opts ...StateStoreOption) Option {
 	return func(o *managerOptions) {
-		if store != nil {
-			o.stateStore = store
-		}
-	}
-}
-
-// WithStateFS persists single-use authorization states in objfs, configured
-// by opts and by any WithStateStoreOptions.
-func WithStateFS(objfs file.ObjectFS, opts ...StateStoreOption) Option {
-	return func(o *managerOptions) {
-		o.stateFS = objfs
+		o.stateBackend = store
 		o.stateStoreOpts = append(o.stateStoreOpts, opts...)
 	}
 }
 
 // WithStateStoreOptions configures the StateStore created by the Manager
-// (in memory, or in the ObjectFS supplied via WithStateFS).
+// (in memory, or in the objstore.Store supplied via WithStateStore).
 func WithStateStoreOptions(opts ...StateStoreOption) Option {
 	return func(o *managerOptions) {
 		o.stateStoreOpts = append(o.stateStoreOpts, opts...)
@@ -293,17 +283,13 @@ func NewManager(ctx context.Context, cfg Config, opts ...Option) (*Manager, erro
 			fn(&o)
 		}
 	}
-	if err := cfg.State.validate(); err != nil {
+	if err := validateManagerOptions(cfg, &o); err != nil {
 		return nil, err
 	}
-	if o.stateCookieName != "" {
-		if err := validateCookieName(o.stateCookieName); err != nil {
-			return nil, err
-		}
-	}
-	if o.stateStore == nil {
-		storeOpts := append([]StateStoreOption{withClock(o.now)}, o.stateStoreOpts...)
-		o.stateStore = NewStateStore(o.stateFS, storeOpts...)
+	storeOpts := append([]StateStoreOption{withClock(o.now)}, o.stateStoreOpts...)
+	o.stateStore = NewStateStore(o.stateBackend, storeOpts...)
+	if cfg.State.MultiReplica && o.stateStore.Scope() != objstore.ScopeGlobal {
+		return nil, fmt.Errorf("%w: state.multi_replica requires an objstore.Store with ScopeGlobal, got %s", ErrInvalidConfig, o.stateStore.Scope())
 	}
 
 	loginPrefix, callbackPrefix, stateTTL, err := cfg.normalizedPrefixes()
@@ -322,12 +308,6 @@ func NewManager(ctx context.Context, cfg Config, opts ...Option) (*Manager, erro
 		providers[name] = p
 		formPost = formPost || p.responseMode == ResponseModeFormPost
 	}
-	if o.resultHandler == nil {
-		o.resultHandler = defaultResultHandler
-	}
-	if o.errorHandler == nil {
-		o.errorHandler = defaultErrorHandler
-	}
 
 	m := &Manager{
 		allowedRedirects: slices.Clone(cfg.AllowedRedirects),
@@ -343,6 +323,24 @@ func NewManager(ctx context.Context, cfg Config, opts ...Option) (*Manager, erro
 		return nil, err
 	}
 	return m, nil
+}
+
+func validateManagerOptions(cfg Config, o *managerOptions) error {
+	if err := cfg.State.validate(); err != nil {
+		return err
+	}
+	if o.stateCookieName != "" {
+		if err := validateCookieName(o.stateCookieName); err != nil {
+			return err
+		}
+	}
+	if o.resultHandler == nil {
+		o.resultHandler = defaultResultHandler
+	}
+	if o.errorHandler == nil {
+		o.errorHandler = defaultErrorHandler
+	}
+	return nil
 }
 
 // bindProvider obtains p's client secret from the key store in ctx, if so
@@ -413,6 +411,15 @@ func (m *Manager) Endpoint(provider string) (xoauth2.Endpoint, bool) {
 		return xoauth2.Endpoint{}, false
 	}
 	return p.oauthCfg.Endpoint, true
+}
+
+// ClientID returns the resolved OAuth 2.0 client_id for provider.
+func (m *Manager) ClientID(provider string) (string, bool) {
+	p, ok := m.providers[provider]
+	if !ok {
+		return "", false
+	}
+	return p.oauthCfg.ClientID, true
 }
 
 // BeginAuth starts a 3-legged authorization code flow for provider and persists

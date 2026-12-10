@@ -25,12 +25,12 @@ It builds on golang.org/x/oauth2 and adds:
   - Automatic PKCE (S256) by default where supported, with per-provider
     opt-out for providers such as Charles Schwab that do not use PKCE.
   - Cryptographically random single-use state tokens, stored in memory or
-    in a cloudeng.io/file.ObjectFS under SHA-256 derived names, with TTL
-    enforcement, browser-cookie binding (one pending login per browser),
+    in a cloudeng.io/file/objstore.Store under SHA-256 derived names with
+    TTL enforcement, browser-cookie binding (one pending login per browser),
     and provider-mixup protection.
   - Unified HTTP handlers (login initiation and callback) plus programmatic
-    BeginAuth/CompleteAuth and token-refresh helpers suitable for CLI login
-    workflows and web servers alike.
+    BeginAuth/CompleteAuth and TokenStore/token-refresh helpers suitable for
+    CLI login workflows and web servers alike.
 
 # Configuration
 
@@ -50,7 +50,8 @@ explicitly. The complete format is:
       browser_binding: true                      # default
       insecure_cookie: false                     # true for http://127.0.0.1 only
       max_pending: 10000                         # default, in-memory store
-      prefix: oauth2-states                      # for WithStateFS
+      prefix: oauth2-states                      # for WithStateStore
+      multi_replica: false                       # require ScopeGlobal state store
     presets:                                     # custom presets
       corp-okta:
         provider: okta
@@ -125,6 +126,13 @@ const (
 )
 ```
 
+### DefaultRefreshLeaseTTL
+```go
+const DefaultRefreshLeaseTTL = 30 * time.Second
+```
+DefaultRefreshLeaseTTL is the default duration of the distributed lease held
+while refreshing an OAuth 2.0 token.
+
 
 
 ## Variables
@@ -186,6 +194,69 @@ Presets returns the sorted list of built-in preset names.
 
 
 ## Types
+### Type AccessTokenBackend
+```go
+type AccessTokenBackend int
+```
+AccessTokenBackend selects where short-lived access tokens are stored.
+
+### Constants
+### AccessTokenFile, AccessTokenKeychain, AccessTokenNone
+```go
+const (
+	// AccessTokenFile stores access tokens in local 0600 JSON objects via
+	// objstore/localstore (or an explicit AccessStore).
+	AccessTokenFile AccessTokenBackend = iota
+	// AccessTokenKeychain stores access tokens in RefreshStore alongside
+	// refresh tokens.
+	AccessTokenKeychain
+	// AccessTokenNone keeps access tokens in an in-memory cache on TokenStore
+	// without persisting them to disk or RefreshStore.
+	AccessTokenNone
+)
+```
+
+
+
+### Methods
+
+```go
+func (AccessTokenBackend) EnumValues() map[string]AccessTokenBackend
+```
+EnumValues satisfies flags.EnumType[AccessTokenBackend].
+
+
+```go
+func (b AccessTokenBackend) MarshalText() ([]byte, error)
+```
+MarshalText implements encoding.TextMarshaler so AccessTokenBackend encodes
+as its string name in both JSON and YAML.
+
+
+```go
+func (b AccessTokenBackend) String() string
+```
+
+
+```go
+func (b *AccessTokenBackend) UnmarshalText(text []byte) error
+```
+UnmarshalText implements encoding.TextUnmarshaler so AccessTokenBackend
+decodes from its string name in both JSON and YAML.
+
+
+
+
+### Type AccessTokenConfig
+```go
+type AccessTokenConfig struct {
+	Backend AccessTokenBackend `yaml:"backend,omitempty" json:"backend,omitempty" doc:"access token storage backend: file (default), keychain, or none"`
+	Dir     string             `yaml:"dir,omitempty" json:"dir,omitempty" doc:"directory for access token files when backend=file; defaults to <UserCacheDir>/oauth2/tokens"`
+}
+```
+AccessTokenConfig configures short-lived access token storage.
+
+
 ### Type AuthOption
 ```go
 type AuthOption func(*authOptions)
@@ -303,12 +374,48 @@ Error implements the error interface.
 
 
 
+### Type CachedAccessToken
+```go
+type CachedAccessToken struct {
+	Provider    string          `json:"provider"`
+	AccessToken keys.TokenBytes `json:"access_token"`
+	TokenType   string          `json:"token_type,omitempty"`
+	Expiry      time.Time       `json:"expiry,omitempty"`
+	UpdatedAt   time.Time       `json:"updated_at,omitempty"`
+}
+```
+CachedAccessToken is the JSON structure written to the access token store.
+It intentionally omits RefreshToken.
+
+### Methods
+
+```go
+func (c *CachedAccessToken) Clear()
+```
+Clear zeros the cached access token bytes.
+
+
+```go
+func (c *CachedAccessToken) ToOAuth2Token() *xoauth2.Token
+```
+ToOAuth2Token converts c into an xoauth2.Token without a refresh token.
+
+
+```go
+func (c *CachedAccessToken) Valid(now time.Time) bool
+```
+Valid reports whether the cached access token is non-empty and not expired
+at now (with a 10-second expiry skew).
+
+
+
+
 ### Type ClientCredentialsConfig
 ```go
 type ClientCredentialsConfig struct {
-	KeyID        string `yaml:"key_id,omitempty" json:"key_id,omitempty" doc:"optional key_id for keys.Info; defaults to client_id when empty"`
-	ClientID     string `yaml:"client_id" json:"client_id" doc:"OAuth2 client ID"`
-	ClientSecret string `yaml:"client_secret,omitempty" json:"client_secret,omitempty" doc:"OAuth2 client secret (optional for public PKCE clients)"`
+	KeyID        string          `yaml:"key_id,omitempty" json:"key_id,omitempty" doc:"optional key_id for keys.Info; defaults to client_id when empty"`
+	ClientID     string          `yaml:"client_id" json:"client_id" doc:"OAuth2 client ID"`
+	ClientSecret keys.TokenBytes `yaml:"client_secret,omitempty" json:"client_secret,omitempty" doc:"OAuth2 client secret (optional for public PKCE clients)"`
 }
 ```
 ClientCredentialsConfig is a YAML/JSON-serializable configuration type for
@@ -316,6 +423,13 @@ CLIs that accept or store an OAuth 2.0 client_id and client_secret pair and
 convert it into a keys.Info entry.
 
 ### Methods
+
+```go
+func (c ClientCredentialsConfig) Clear()
+```
+Clear zeros ClientSecret. Callers should call Clear, typically using a defer
+statement, once the credentials are no longer needed.
+
 
 ```go
 func (c ClientCredentialsConfig) KeyInfo(user string) (keys.Info, error)
@@ -329,8 +443,9 @@ KeyID if set, falling back to ClientID.
 func (c ClientCredentialsConfig) KeyInfoWithID(user, keyID string) (keys.Info, error)
 ```
 KeyInfoWithID creates a keys.Info for user and keyID (falling back to
-ClientID when keyID is empty) holding ClientID in extra (ClientKeyExtra) and
-ClientSecret as the token.
+ClientID when keyID is empty) holding ClientID in extra (ClientKeyExtra)
+and ClientSecret as the token. The returned Info holds its own copy of
+ClientSecret, so c may be cleared independently of it.
 
 
 ```go
@@ -541,6 +656,12 @@ refreshes and must outlive the client.
 
 
 ```go
+func (m *Manager) ClientID(provider string) (string, bool)
+```
+ClientID returns the resolved OAuth 2.0 client_id for provider.
+
+
+```go
 func (m *Manager) CompleteAuth(ctx context.Context, state, code, expectedProvider string) (*Result, error)
 ```
 CompleteAuth consumes state, verifies provider identity (when
@@ -676,25 +797,18 @@ the limit of one outstanding login per browser.
 
 
 ```go
-func WithStateFS(objfs file.ObjectFS, opts ...StateStoreOption) Option
+func WithStateStore(store objstore.Store, opts ...StateStoreOption) Option
 ```
-WithStateFS persists single-use authorization states in objfs, configured by
-opts and by any WithStateStoreOptions.
-
-
-```go
-func WithStateStore(store *StateStore) Option
-```
-WithStateStore sets the StateStore used to persist single-use authorization
-states, taking precedence over WithStateFS and WithStateStoreOptions.
-Defaults to an in-memory StateStore.
+WithStateStore persists single-use authorization states in store, configured
+by opts and by any WithStateStoreOptions. Defaults to an in-memory
+objstore.Memory store.
 
 
 ```go
 func WithStateStoreOptions(opts ...StateStoreOption) Option
 ```
 WithStateStoreOptions configures the StateStore created by the Manager (in
-memory, or in the ObjectFS supplied via WithStateFS).
+memory, or in the objstore.Store supplied via WithStateStore).
 
 
 
@@ -805,6 +919,15 @@ ClientSecretKey or ClientSecretJWT are only looked up by NewManager.
 
 
 
+### Type RefreshTokenConfig
+```go
+type RefreshTokenConfig struct {
+	Item string `yaml:"item,omitempty" json:"item,omitempty" doc:"namespace prefix for storing refresh tokens; defaults to <keychain.item>-tokens or oauth2-tokens"`
+}
+```
+RefreshTokenConfig configures long-lived refresh token key naming.
+
+
 ### Type ResponseMode
 ```go
 type ResponseMode string
@@ -878,9 +1001,12 @@ type StateConfig struct {
 	// default in-memory store (defaults to 10000).
 	MaxPending int `yaml:"max_pending,omitempty" json:"max_pending,omitempty" doc:"maximum pending states held in memory; defaults to 10000"`
 
-	// Prefix places state objects under this prefix when states are stored in
-	// a file.ObjectFS (see WithStateFS).
-	Prefix string `yaml:"prefix,omitempty" json:"prefix,omitempty" doc:"prefix for state objects stored in a file.ObjectFS"`
+	// Prefix places state objects under this key prefix in the objstore.Store.
+	Prefix string `yaml:"prefix,omitempty" json:"prefix,omitempty" doc:"key prefix for state objects stored in an objstore.Store"`
+
+	// MultiReplica requires the Manager's StateStore to use an objstore.Store
+	// whose Scope is ScopeGlobal.
+	MultiReplica bool `yaml:"multi_replica,omitempty" json:"multi_replica,omitempty" doc:"require an objstore.Store with ScopeGlobal for multi-replica deployments"`
 }
 ```
 StateConfig configures how pending authorization states are stored and bound
@@ -894,37 +1020,33 @@ type StateStore struct {
 }
 ```
 StateStore persists single-use in-flight OAuth 2.0 authorization states,
-encoded as JSON, either in memory or in a cloudeng.io/file.ObjectFS.
+encoded as JSON and stored with TTLs in a cloudeng.io/file/objstore.Store
+wrapped by objstore.Expiring.
 
 Each state is stored under the SHA-256 digest of its value, so that
 untrusted state query parameters can never cause path traversal.
 
-The in-memory store removes expired states itself and is bounded,
-see WithMaxPendingStates. States stored in an ObjectFS are only removed when
-consumed or by DeleteAll: abandoned logins must be cleaned up by the caller
-(or by the storage system, eg. an object lifecycle rule).
-
-A state is consumed at most once by any one StateStore. Processes that
-share an ObjectFS get the same guarantee only if its Delete fails with
-fs.ErrNotExist for every caller but one when several delete the same object
-concurrently; object stores such as S3 do not, and nor do all local file
-systems under concurrent access. Use a single process, or sticky routing of
-callbacks, when strict single use matters.
+When backed by *objstore.Memory (the default when no Store is provided),
+StateStore removes expired entries itself and enforces WithMaxPendingStates.
+When backed by a persistent Store (such as localstore.Store or a cloud
+store), abandoned logins remain until consumed or removed by Sweep (when the
+Store implements objstore.Lister) or storage lifecycle rules.
 
 ### Functions
 
 ```go
 func NewMemoryStateStore(opts ...StateStoreOption) *StateStore
 ```
-NewMemoryStateStore creates a bounded, concurrency-safe in-memory
-StateStore.
+NewMemoryStateStore creates a bounded, concurrency-safe in-memory StateStore
+backed by objstore.NewMemory.
 
 
 ```go
-func NewStateStore(objfs file.ObjectFS, opts ...StateStoreOption) *StateStore
+func NewStateStore(store objstore.Store, opts ...StateStoreOption) *StateStore
 ```
-NewStateStore creates a StateStore layered over objfs using JSON encoding.
-If objfs is nil, a bounded in-memory store is used.
+NewStateStore creates a StateStore layered over store using
+objstore.Expiring and JSON encoding. If store is nil, a bounded
+objstore.Memory is used.
 
 
 
@@ -933,20 +1055,34 @@ If objfs is nil, a bounded in-memory store is used.
 ```go
 func (s *StateStore) Consume(ctx context.Context, state string) (AuthState, error)
 ```
-Consume reads, deletes, and decodes the state entry, enforcing single use
-and expiration.
-
-
-```go
-func (s *StateStore) DeleteAll(ctx context.Context) error
-```
-DeleteAll deletes all stored states.
+Consume atomically reads and deletes the state entry via Expiring.Take,
+enforcing single use and expiration.
 
 
 ```go
 func (s *StateStore) Save(ctx context.Context, state string, entry AuthState) error
 ```
-Save encodes entry as JSON and stores it keyed by a SHA-256 digest of state.
+Save encodes entry as JSON and stores it using Expiring.Put with IfAbsent,
+keyed by a SHA-256 digest of state.
+
+
+```go
+func (s *StateStore) Scope() objstore.Scope
+```
+Scope returns the atomicity scope of the underlying objstore.Store.
+
+
+```go
+func (s *StateStore) Store() objstore.Store
+```
+Store returns the underlying objstore.Store.
+
+
+```go
+func (s *StateStore) Sweep(ctx context.Context) (int, error)
+```
+Sweep removes expired state entries under the configured prefix when the
+underlying objstore.Store implements objstore.Lister.
 
 
 
@@ -962,22 +1098,152 @@ StateStoreOption configures a StateStore.
 ```go
 func WithMaxPendingStates(n int) StateStoreOption
 ```
-WithMaxPendingStates limits how many unexpired pending states the default
-in-memory store retains before returning ErrStateStoreFull.
+WithMaxPendingStates limits how many unexpired pending states
+an *objstore.Memory-backed StateStore retains before returning
+ErrStateStoreFull.
 
 
 ```go
 func WithStateFileMode(perm fs.FileMode) StateStoreOption
 ```
-WithStateFileMode overrides the file permissions passed to ObjectFS.Put when
-persisting encoded state entries (defaults to 0600).
+WithStateFileMode overrides the file permissions passed to PutOptions.Perm
+when persisting encoded state entries (defaults to 0600).
 
 
 ```go
 func WithStatePrefix(prefix string) StateStoreOption
 ```
 WithStatePrefix places encoded state objects under prefix in the backing
-file.ObjectFS.
+objstore.Store.
+
+
+
+
+### Type TokenStorageConfig
+```go
+type TokenStorageConfig struct {
+	Refresh RefreshTokenConfig `yaml:"refresh,omitempty" json:"refresh,omitempty" doc:"long-lived refresh token storage configuration"`
+	Access  AccessTokenConfig  `yaml:"access,omitempty" json:"access,omitempty" doc:"short-lived access token storage configuration"`
+}
+```
+TokenStorageConfig configures where long-lived refresh tokens and
+short-lived access tokens are stored.
+
+### Methods
+
+```go
+func (t TokenStorageConfig) Validate() error
+```
+Validate validates the token storage configuration.
+
+
+
+
+### Type TokenStore
+```go
+type TokenStore struct {
+	Config TokenStorageConfig
+	// KeychainItem is used to derive the default refresh token prefix.
+	KeychainItem string
+	// AppDir is used to derive the default access token directory.
+	AppDir string
+	// RefreshStore holds long-lived refresh tokens, refresh leases, and (when
+	// Config.Access.Backend == AccessTokenKeychain) cached access tokens.
+	RefreshStore objstore.Store
+	// AccessStore caches short-lived access tokens when
+	// Config.Access.Backend == AccessTokenFile. When nil, a localstore.Store
+	// rooted at AccessTokenDir() is opened lazily.
+	AccessStore objstore.Store
+	// LeaseTTL sets the lifetime of refresh leases (defaults to
+	// DefaultRefreshLeaseTTL).
+	LeaseTTL time.Duration
+	// Now defaults to time.Now().UTC().
+	Now func() time.Time
+	// contains filtered or unexported fields
+}
+```
+TokenStore persists and refreshes OAuth 2.0 refresh and access tokens using
+cloudeng.io/file/objstore.Store backends, coordinating concurrent refreshes
+under an objstore.Lease. A TokenStore must not be copied after first use.
+
+### Methods
+
+```go
+func (s *TokenStore) AccessToken(ctx context.Context, mgr *Manager, user, provider string) (*CachedAccessToken, error)
+```
+AccessToken returns a valid access token for user and provider, refreshing
+under an objstore.Lease via mgr when the cached access token is missing
+or expired (and re-checking the cache once the lease is held). If Refresh
+returns a usable token alongside a persistence error, both the token and the
+error are returned.
+
+
+```go
+func (s *TokenStore) AccessTokenDir() (string, error)
+```
+AccessTokenDir returns the directory used when Access.Backend is
+AccessTokenFile.
+
+
+```go
+func (s *TokenStore) AccessTokenFilePath(provider, user string) (string, error)
+```
+AccessTokenFilePath returns the filesystem path for the cached access token
+of provider and user when backed by localstore under AccessTokenDir.
+
+
+```go
+func (s *TokenStore) AccessTokenKey(provider, user string) string
+```
+AccessTokenKey returns the objstore key used to store the cached access
+token for provider and user in the access token store.
+
+
+```go
+func (s *TokenStore) LoadAccessToken(ctx context.Context, user, provider string) (*CachedAccessToken, bool, error)
+```
+LoadAccessToken retrieves the cached access token for user and provider.
+
+
+```go
+func (s *TokenStore) LoadRefreshToken(ctx context.Context, user, provider string) (*xoauth2.Token, bool, error)
+```
+LoadRefreshToken retrieves the stored refresh token for user and provider.
+
+
+```go
+func (s *TokenStore) Refresh(ctx context.Context, mgr *Manager, user, provider string) (*xoauth2.Token, error)
+```
+Refresh acquires the per-(user, provider) refresh lease, exchanges the
+stored refresh token for a new access token via mgr, persists the updated
+tokens, and returns the refreshed token.
+
+If saving the rotated refresh token to RefreshStore fails after a successful
+token exchange, Refresh returns both the refreshed token and the save error
+so callers do not lose a valid token. Failures to update the access token
+cache are logged as warnings and do not fail Refresh.
+
+
+```go
+func (s *TokenStore) RefreshItem() string
+```
+RefreshItem returns the namespace prefix used for storing refresh tokens.
+
+
+```go
+func (s *TokenStore) Save(ctx context.Context, user, provider string, tok *xoauth2.Token) error
+```
+Save stores tok's refresh token (if present) in RefreshStore and its access
+token (if present) in the configured access token backend.
+
+
+```go
+func (s *TokenStore) TokenSource(ctx context.Context, mgr *Manager, user, provider string) xoauth2.TokenSource
+```
+TokenSource returns an xoauth2.TokenSource backed by s and mgr that returns
+cached access tokens and refreshes automatically when expired. ctx is used
+for every load, save and refresh made by the returned TokenSource and so
+must not be canceled while the TokenSource is in use.
 
 
 
