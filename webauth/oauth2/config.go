@@ -937,6 +937,11 @@ func (c Config) resolveAll(customPresets map[string]ProviderConfig) (map[string]
 		if c.RedirectBaseURL != "" {
 			defaultRedirect = buildProviderRedirectURL(c.RedirectBaseURL, callbackPrefix, name)
 		}
+		if pcfg.Provider == "" && pcfg.AuthURL == "" && pcfg.TokenURL == "" {
+			if _, err := lookupCombinedPreset(name, customPresets, 0); err == nil {
+				pcfg.Provider = name
+			}
+		}
 		res, err := pcfg.resolve(defaultRedirect, customPresets)
 		if err != nil {
 			return nil, fmt.Errorf("provider %q: %w", name, err)
