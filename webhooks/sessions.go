@@ -114,14 +114,15 @@ type sessionReader struct {
 // session and there is a reader to bind it to, in which case they go to the
 // queue of that reader.
 type router struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	opts    options
-	shared  *patterns.FIFO[delivery]
-	mu      sync.Mutex
-	policy  SessionPolicy
-	readers []*sessionReader
-	bound   map[string]*binding // session to its reader
+	ctx      context.Context
+	cancel   context.CancelFunc
+	opts     options
+	shared   *patterns.FIFO[delivery]
+	mu       sync.Mutex
+	policy   SessionPolicy
+	readers  []*sessionReader
+	bound    map[string]*binding // session to its reader
+	monitors *monitors
 }
 
 // binding is the reader that a session is bound to, and when the session last
@@ -138,17 +139,19 @@ func newRouter(ctx context.Context, opts options) *router {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	return &router{
-		ctx:    ctx,
-		cancel: cancel,
-		opts:   opts,
-		shared: patterns.NewFIFO(ctx, int(opts.size), expiryScan(opts)...),
-		policy: policy,
-		bound:  map[string]*binding{},
+		ctx:      ctx,
+		cancel:   cancel,
+		opts:     opts,
+		shared:   patterns.NewFIFO(ctx, int(opts.size), expiryScan(opts)...),
+		policy:   policy,
+		bound:    map[string]*binding{},
+		monitors: newMonitors(opts),
 	}
 }
 
 func (rt *router) Stop(ctx context.Context) {
 	rt.cancel()
+	rt.monitors.close()
 	rt.shared.Stop(ctx)
 }
 
@@ -167,8 +170,19 @@ func (rt *router) expire(now time.Time) {
 }
 
 // route relays d, returning the error, if any, if ctx or the relay's ctx ended
-// before it could be queued.
+// before it could be queued. Monitors of received webhooks are sent d only
+// once it has been queued, so that they do not see a webhook that was not
+// relayed.
 func (rt *router) route(ctx context.Context, d delivery) error {
+	if err := rt.queue(ctx, d); err != nil {
+		return err
+	}
+	rt.monitors.received.Publish(d)
+	return nil
+}
+
+// queue queues d for the reader its session is bound to, or the shared queue.
+func (rt *router) queue(ctx context.Context, d delivery) error {
 	if d.session != "" {
 		rt.mu.Lock()
 		if q := rt.bind(d); q != nil {
@@ -289,6 +303,22 @@ func newDeliveryEncoder(w io.Writer) *jsontext.Encoder {
 	return jsontext.NewEncoder(w)
 }
 
+func requireFlusher(w http.ResponseWriter) (http.Flusher, bool) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming is not supported: the response cannot be flushed", http.StatusInternalServerError)
+		return nil, false
+	}
+	return flusher, true
+}
+
+func startStream(w http.ResponseWriter, flusher http.Flusher) *jsontext.Encoder {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+	return newDeliveryEncoder(w)
+}
+
 func encodeDelivery(enc *jsontext.Encoder, d delivery) error {
 	return json.MarshalEncode(enc, newDelivery(d), json.Deterministic(true))
 }
@@ -326,6 +356,7 @@ func (r *Relay) sendDelivery(ctx context.Context, w http.ResponseWriter, enc *js
 	}
 	r.opts.logger.Info("WaitForWebhook: sent payload to client", "size", len(d.body), "session", d.session, "last", d.last)
 	r.opts.readCounter(ctx)
+	r.router.monitors.consumed.Publish(d)
 	return true
 }
 
@@ -337,8 +368,7 @@ func (r *Relay) serve(w http.ResponseWriter, req *http.Request, stream bool) {
 	var flusher http.Flusher
 	if stream {
 		var ok bool
-		if flusher, ok = w.(http.Flusher); !ok {
-			http.Error(w, "streaming is not supported: the response cannot be flushed", http.StatusInternalServerError)
+		if flusher, ok = requireFlusher(w); !ok {
 			return
 		}
 	}
@@ -349,12 +379,13 @@ func (r *Relay) serve(w http.ResponseWriter, req *http.Request, stream bool) {
 		ownOut = own.queue.Out()
 		defer r.router.leave(own)
 	}
-	w.Header().Set("Content-Type", "application/json")
+	var enc *jsontext.Encoder
 	if stream {
-		w.WriteHeader(http.StatusOK)
-		flusher.Flush()
+		enc = startStream(w, flusher)
+	} else {
+		w.Header().Set("Content-Type", "application/json")
+		enc = newDeliveryEncoder(w)
 	}
-	enc := newDeliveryEncoder(w)
 	for {
 		var d delivery
 		var ok bool

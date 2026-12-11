@@ -526,3 +526,30 @@ func TestConfigValidateSessions(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigMonitors(t *testing.T) {
+	for _, tc := range []struct {
+		c  webhooks.Config
+		ok bool
+	}{
+		{webhooks.Config{DeliveryPath: "/d", RelayPath: "/r"}, true},
+		{webhooks.Config{DeliveryPath: "/d", RelayPath: "/r", MonitorPath: "/m"}, true},
+		{webhooks.Config{DeliveryPath: "/d", RelayPath: "/r", MonitorPath: "/m", MaxMonitors: -1}, true},
+		{webhooks.Config{DeliveryPath: "/d", RelayPath: "/r", MonitorPath: "/d"}, false},
+		{webhooks.Config{DeliveryPath: "/d", RelayPath: "/r", MonitorPath: "/r"}, false},
+		{webhooks.Config{DeliveryPath: "/d", RelayPath: "/r", MaxQueueSize: -1}, false},
+		{webhooks.Config{DeliveryPath: "/d", RelayPath: "/r", MonitorQueueSize: -1}, false},
+	} {
+		if err := tc.c.Validate(); (err == nil) != tc.ok {
+			t.Errorf("%+v: got %v, want ok %v", tc.c, err, tc.ok)
+		}
+	}
+
+	var c webhooks.Config
+	if err := yaml.Unmarshal([]byte("monitor_path: /m\nmax_monitors: 2\nmonitor_queue_size: 7\n"), &c); err != nil {
+		t.Fatal(err)
+	}
+	if c.MonitorPath != "/m" || c.MaxMonitors != 2 || c.MonitorQueueSize != 7 {
+		t.Errorf("got %+v", c)
+	}
+}
