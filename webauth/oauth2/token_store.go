@@ -6,6 +6,7 @@ package oauth2
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -146,10 +147,17 @@ func (c *CachedAccessToken) Valid(now time.Time) bool {
 	if c == nil || len(c.AccessToken) == 0 {
 		return false
 	}
-	if c.Expiry.IsZero() {
-		return true
-	}
-	return c.Expiry.After(now.Add(10 * time.Second))
+	return unexpired(c.Expiry, now)
+}
+
+// accessTokenExpirySkew is how long before its expiry an access token is
+// treated as expired.
+const accessTokenExpirySkew = 10 * time.Second
+
+// unexpired reports whether a token that expires at expiry, never if it is
+// zero, can still be used at now.
+func unexpired(expiry, now time.Time) bool {
+	return expiry.IsZero() || expiry.After(now.Add(accessTokenExpirySkew))
 }
 
 // ToOAuth2Token converts c into an xoauth2.Token without a refresh token.
@@ -555,4 +563,44 @@ func (ts storeTokenSource) Token() (*xoauth2.Token, error) {
 	}
 	defer cached.Clear()
 	return cached.ToOAuth2Token(), nil
+}
+
+// InvalidateAccessToken removes the cached access token for user and provider
+// if it is still rejected, an access token that a server has rejected, so that
+// the next AccessToken call refreshes it. It does nothing, and returns nil, if
+// no access token is cached or the cached one has already been replaced by
+// another, for example by a concurrent refresh in this or another process. An
+// empty rejected removes whatever access token is cached. A cached token that
+// cannot be read is removed.
+func (s *TokenStore) InvalidateAccessToken(ctx context.Context, user, provider, rejected string) error {
+	store, err := s.accessStore()
+	if err != nil {
+		return err
+	}
+	key := s.AccessTokenKey(provider, user)
+	data, version, err := store.Get(ctx, key)
+	if err != nil {
+		if errors.Is(err, objstore.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer clear(data)
+	if rejected != "" {
+		var cached CachedAccessToken
+		if json.Unmarshal(data, &cached) == nil {
+			same := subtle.ConstantTimeCompare(cached.AccessToken, []byte(rejected)) == 1
+			cached.Clear()
+			if !same {
+				return nil
+			}
+		}
+	}
+	// The delete is conditional on the version read, so that a token stored
+	// since, by a refresh, is not removed.
+	err = store.Delete(ctx, key, version)
+	if errors.Is(err, objstore.ErrNotExist) || errors.Is(err, objstore.ErrConflict) {
+		return nil
+	}
+	return err
 }

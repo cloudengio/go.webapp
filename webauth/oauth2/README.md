@@ -374,6 +374,61 @@ Error implements the error interface.
 
 
 
+### Type Authorizer
+```go
+type Authorizer struct {
+	// contains filtered or unexported fields
+}
+```
+Authorizer authorizes outbound requests with the access tokens of a user
+for a provider, obtained from a TokenStore, refreshing them when they
+expire or when a server rejects them, see Invalidate. It implements
+httpauth.Authorizer and xoauth2.TokenSource, and Transport returns an
+http.RoundTripper that uses it and handles rejected tokens itself.
+
+### Methods
+
+```go
+func (a *Authorizer) Invalidate(tok *xoauth2.Token)
+```
+Invalidate reports that a server rejected tok, for example with a 401
+Unauthorized response, so that the next Token or WithAuthorization call
+obtains a new one. The rejected token is removed from the TokenStore by that
+next call, and only if the store still holds it.
+
+It does nothing if tok has already been replaced, so that when several
+requests made with the same token are rejected, the token is refreshed once
+rather than once for each of them.
+
+
+```go
+func (a *Authorizer) Token() (*xoauth2.Token, error)
+```
+Token returns a valid OAuth 2.0 token, refreshing it via the TokenStore
+when it has expired or been invalidated. It uses the context given to
+TokenStore.Authorizer.
+
+
+```go
+func (a *Authorizer) Transport(base http.RoundTripper) http.RoundTripper
+```
+Transport returns an http.RoundTripper that authorizes each request using a,
+and sends it using base, or http.DefaultTransport if base is nil. When a
+response is 401 Unauthorized, it invalidates the token that was rejected,
+see Invalidate, and sends the request once more with a new token, unless
+its body cannot be sent again because req.GetBody is nil. The request is not
+modified: a clone of it is sent.
+
+
+```go
+func (a *Authorizer) WithAuthorization(ctx context.Context, req *http.Request) error
+```
+WithAuthorization sets the Authorization header of req to a valid token,
+as described by Token, using ctx for any refresh.
+
+
+
+
 ### Type CachedAccessToken
 ```go
 type CachedAccessToken struct {
@@ -1197,6 +1252,28 @@ func (s *TokenStore) AccessTokenKey(provider, user string) string
 ```
 AccessTokenKey returns the objstore key used to store the cached access
 token for provider and user in the access token store.
+
+
+```go
+func (s *TokenStore) Authorizer(ctx context.Context, mgr *Manager, user, provider string) *Authorizer
+```
+Authorizer returns an Authorizer for user and provider backed by s and mgr.
+ctx is used by Token, which has no context of its own, for every load, save,
+invalidation and refresh that it makes, and so must not be canceled while
+the Authorizer is in use. WithAuthorization and Transport use the context of
+their request instead.
+
+
+```go
+func (s *TokenStore) InvalidateAccessToken(ctx context.Context, user, provider, rejected string) error
+```
+InvalidateAccessToken removes the cached access token for user and provider
+if it is still rejected, an access token that a server has rejected, so that
+the next AccessToken call refreshes it. It does nothing, and returns nil,
+if no access token is cached or the cached one has already been replaced by
+another, for example by a concurrent refresh in this or another process.
+An empty rejected removes whatever access token is cached. A cached token
+that cannot be read is removed.
 
 
 ```go
