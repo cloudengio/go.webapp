@@ -108,16 +108,18 @@ func (a *Authorizer) WithAuthorization(ctx context.Context, req *http.Request) e
 }
 
 // maxTokenAttempts bounds how many times token obtains a token from the store
-// when the one it obtained was rejected while it was doing so.
+// when each one it obtains has been rejected.
 const maxTokenAttempts = 3
 
 // token returns a copy of the current token if it is valid, and otherwise
 // removes any rejected token from the store and obtains one from it. The lock
 // is not held while the store is used, so that a refresh does not hold up
 // Invalidate or the callers that already have a valid token; concurrent
-// refreshes are coordinated by the store's lease. A token that was rejected
-// while it was being obtained, see tokenOnce, is not returned: another is
-// obtained instead.
+// refreshes are coordinated by the store's lease. A token known to have been
+// rejected is never returned: another is obtained instead, up to
+// maxTokenAttempts times, after which an error is returned. So a provider that
+// keeps issuing a rejected token causes up to maxTokenAttempts refreshes for
+// every call until a token it issues is accepted.
 func (a *Authorizer) token(ctx context.Context) (*xoauth2.Token, error) {
 	for attempt := 1; ; attempt++ {
 		tok, retry, err := a.tokenOnce(ctx)
@@ -132,9 +134,9 @@ func (a *Authorizer) token(ctx context.Context) (*xoauth2.Token, error) {
 
 // tokenOnce implements token, reporting retry if the token it obtained has
 // been rejected, either while it was obtaining it or before, should the store
-// or the provider return a rejected token again. Since gen is noted before the store is
-// used and checked after, the token is committed as current only if nothing
-// changed meanwhile; otherwise the newer current token is preferred.
+// or the provider return a rejected token again. Since gen is noted before the
+// store is used and checked after, the token is committed as current only if
+// nothing changed meanwhile; otherwise the newer current token is preferred.
 func (a *Authorizer) tokenOnce(ctx context.Context) (tok *xoauth2.Token, retry bool, err error) {
 	now := a.store.now()
 	a.mu.Lock()
