@@ -79,10 +79,13 @@ func (a *Authorizer) Invalidate(tok *xoauth2.Token) {
 	if a.current != nil && a.current.AccessToken != tok.AccessToken {
 		return
 	}
-	a.current = nil
-	if !slices.Contains(a.rejected, tok.AccessToken) {
-		a.rejected = append(a.rejected, tok.AccessToken)
+	if a.current == nil && slices.Contains(a.rejected, tok.AccessToken) {
+		// Already pending: nothing changes, so token calls in flight, which
+		// noted gen after tok was added, may still commit what they obtain.
+		return
 	}
+	a.current = nil
+	a.rejected = append(a.rejected, tok.AccessToken)
 	a.gen++
 }
 
@@ -105,16 +108,18 @@ func (a *Authorizer) WithAuthorization(ctx context.Context, req *http.Request) e
 }
 
 // maxTokenAttempts bounds how many times token obtains a token from the store
-// when the one it obtained was rejected while it was doing so.
+// when each one it obtains has been rejected.
 const maxTokenAttempts = 3
 
 // token returns a copy of the current token if it is valid, and otherwise
 // removes any rejected token from the store and obtains one from it. The lock
 // is not held while the store is used, so that a refresh does not hold up
 // Invalidate or the callers that already have a valid token; concurrent
-// refreshes are coordinated by the store's lease. A token that was rejected
-// while it was being obtained, see tokenOnce, is not returned: another is
-// obtained instead.
+// refreshes are coordinated by the store's lease. A token known to have been
+// rejected is never returned: another is obtained instead, up to
+// maxTokenAttempts times, after which an error is returned. So a provider that
+// keeps issuing a rejected token causes up to maxTokenAttempts refreshes for
+// every call until a token it issues is accepted.
 func (a *Authorizer) token(ctx context.Context) (*xoauth2.Token, error) {
 	for attempt := 1; ; attempt++ {
 		tok, retry, err := a.tokenOnce(ctx)
@@ -127,10 +132,11 @@ func (a *Authorizer) token(ctx context.Context) (*xoauth2.Token, error) {
 	}
 }
 
-// tokenOnce implements token, reporting retry if the token it obtained was
-// rejected while it was obtaining it. Since gen is noted before the store is
-// used and checked after, the token is committed as current only if nothing
-// changed meanwhile; otherwise the newer current token is preferred.
+// tokenOnce implements token, reporting retry if the token it obtained has
+// been rejected, either while it was obtaining it or before, should the store
+// or the provider return a rejected token again. Since gen is noted before the
+// store is used and checked after, the token is committed as current only if
+// nothing changed meanwhile; otherwise the newer current token is preferred.
 func (a *Authorizer) tokenOnce(ctx context.Context) (tok *xoauth2.Token, retry bool, err error) {
 	now := a.store.now()
 	a.mu.Lock()
@@ -163,6 +169,10 @@ func (a *Authorizer) tokenOnce(ctx context.Context) (tok *xoauth2.Token, retry b
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	switch {
+	case slices.Contains(a.rejected, tok.AccessToken):
+		// Rejected while it was being obtained, or obtained again, unchanged,
+		// after being rejected: it must not be used.
+		return nil, true, nil
 	case a.gen == gen:
 		a.rejected = nil
 		a.current = tok
@@ -170,8 +180,6 @@ func (a *Authorizer) tokenOnce(ctx context.Context) (tok *xoauth2.Token, retry b
 	case a.current != nil && unexpired(a.current.Expiry, now):
 		ret := *a.current
 		return &ret, false, nil
-	case slices.Contains(a.rejected, tok.AccessToken):
-		return nil, true, nil
 	}
 	ret := *tok
 	return &ret, false, nil
