@@ -5,7 +5,7 @@ go 1.27.0
 require (
 	cloudeng.io/aws v0.0.0-20261113223917-0169958b35e4
 	cloudeng.io/cmdutil v0.0.0-20261210230930-795a3232599c
-	cloudeng.io/errors v0.0.14-0.20260312171538-61fcde6ce278
+	cloudeng.io/errors v0.0.14-0.20261211200254-402a023bdfa8
 	cloudeng.io/file v0.0.0-20261210230930-795a3232599c
 	cloudeng.io/logging v0.0.0-20261207162947-d9f98b2bf7c9
 	cloudeng.io/net v0.0.0-20261210230930-795a3232599c
@@ -14,12 +14,12 @@ require (
 )
 
 require (
-	cloudeng.io/algo v0.0.0-20261210203704-21556aa4465e // indirect
+	cloudeng.io/algo v0.0.0-20261211214813-2996018581fd // indirect
 	cloudeng.io/os v0.0.0-20261209042949-c0f7249fdd54 // indirect
 	cloudeng.io/sync v0.0.13-0.20261210230930-795a3232599c // indirect
-	cloudeng.io/sys v0.0.0-20261210203704-21556aa4465e // indirect
-	cloudeng.io/text v0.0.16-0.20260624171915-da98fe9dec2b // indirect
-	cloudeng.io/types v0.0.0-20261210203704-21556aa4465e // indirect
+	cloudeng.io/sys v0.0.0-20261211214813-2996018581fd // indirect
+	cloudeng.io/text v0.0.16-0.20261211200254-402a023bdfa8 // indirect
+	cloudeng.io/types v0.0.0-20261211214813-2996018581fd // indirect
 	github.com/aws/aws-sdk-go-v2 v1.48.0 // indirect
 	github.com/aws/aws-sdk-go-v2/config v1.33.21 // indirect
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.3 // indirect
