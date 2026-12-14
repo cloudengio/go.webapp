@@ -79,10 +79,13 @@ func (a *Authorizer) Invalidate(tok *xoauth2.Token) {
 	if a.current != nil && a.current.AccessToken != tok.AccessToken {
 		return
 	}
-	a.current = nil
-	if !slices.Contains(a.rejected, tok.AccessToken) {
-		a.rejected = append(a.rejected, tok.AccessToken)
+	if a.current == nil && slices.Contains(a.rejected, tok.AccessToken) {
+		// Already pending: nothing changes, so token calls in flight, which
+		// noted gen after tok was added, may still commit what they obtain.
+		return
 	}
+	a.current = nil
+	a.rejected = append(a.rejected, tok.AccessToken)
 	a.gen++
 }
 
@@ -127,8 +130,9 @@ func (a *Authorizer) token(ctx context.Context) (*xoauth2.Token, error) {
 	}
 }
 
-// tokenOnce implements token, reporting retry if the token it obtained was
-// rejected while it was obtaining it. Since gen is noted before the store is
+// tokenOnce implements token, reporting retry if the token it obtained has
+// been rejected, either while it was obtaining it or before, should the store
+// or the provider return a rejected token again. Since gen is noted before the store is
 // used and checked after, the token is committed as current only if nothing
 // changed meanwhile; otherwise the newer current token is preferred.
 func (a *Authorizer) tokenOnce(ctx context.Context) (tok *xoauth2.Token, retry bool, err error) {
@@ -163,6 +167,10 @@ func (a *Authorizer) tokenOnce(ctx context.Context) (tok *xoauth2.Token, retry b
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	switch {
+	case slices.Contains(a.rejected, tok.AccessToken):
+		// Rejected while it was being obtained, or obtained again, unchanged,
+		// after being rejected: it must not be used.
+		return nil, true, nil
 	case a.gen == gen:
 		a.rejected = nil
 		a.current = tok
@@ -170,8 +178,6 @@ func (a *Authorizer) tokenOnce(ctx context.Context) (tok *xoauth2.Token, retry b
 	case a.current != nil && unexpired(a.current.Expiry, now):
 		ret := *a.current
 		return &ret, false, nil
-	case slices.Contains(a.rejected, tok.AccessToken):
-		return nil, true, nil
 	}
 	ret := *tok
 	return &ret, false, nil

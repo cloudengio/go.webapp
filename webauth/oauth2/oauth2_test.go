@@ -33,6 +33,9 @@ type mockIDP struct {
 	clientSecret string
 	codes        map[string]issuedCode
 	refreshCount int
+	// refreshedAccess, if set, returns the access token issued by the nth
+	// refresh, in place of access-refreshed.
+	refreshedAccess func(n int) string
 	// tokenForms records the form of every token request.
 	tokenForms []url.Values
 	// verifySecret, if set, replaces the comparison of client_secret
@@ -190,6 +193,13 @@ func (m *mockIDP) verifyPKCE(challenge, verifier string) string {
 	return ""
 }
 
+// setRefreshedAccess sets refreshedAccess.
+func (m *mockIDP) setRefreshedAccess(fn func(n int) string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refreshedAccess = fn
+}
+
 func (m *mockIDP) handleRefreshGrant(w http.ResponseWriter, r *http.Request) {
 	if r.PostForm.Get("refresh_token") != "refresh-1" {
 		http.Error(w, "invalid refresh_token", http.StatusBadRequest)
@@ -197,8 +207,12 @@ func (m *mockIDP) handleRefreshGrant(w http.ResponseWriter, r *http.Request) {
 	}
 	m.mu.Lock()
 	m.refreshCount++
+	access := "access-refreshed"
+	if m.refreshedAccess != nil {
+		access = m.refreshedAccess(m.refreshCount)
+	}
 	m.mu.Unlock()
-	writeTokenJSON(w, "access-refreshed", "refresh-1")
+	writeTokenJSON(w, access, "refresh-1")
 }
 
 func writeTokenJSON(w http.ResponseWriter, access, refresh string) {

@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -386,6 +387,14 @@ func (s *blockingGetStore) Get(ctx context.Context, key string) ([]byte, objstor
 	return data, ver, err
 }
 
+// tokenResult is the outcome of a Token call made by a goroutine, which
+// reports it to the test rather than calling t.Errorf itself, since that
+// goroutine may outlive the test.
+type tokenResult struct {
+	tok *xoauth2.Token
+	err error
+}
+
 func TestAuthorizerInvalidateBeforeInFlightCommit(t *testing.T) {
 	ctx := t.Context()
 	mgr, idp := newRefreshTestManager(t)
@@ -393,14 +402,10 @@ func TestAuthorizerInvalidateBeforeInFlightCommit(t *testing.T) {
 	ts := newAuthorizerStore(t, oauth2.AccessTokenFile, accStore, "Bearer")
 	auth := ts.Authorizer(ctx, mgr, "alice", "p")
 
-	type result struct {
-		tok *xoauth2.Token
-		err error
-	}
-	done1 := make(chan result, 1)
+	done1 := make(chan tokenResult, 1)
 	go func() {
 		tok, err := auth.Token()
-		done1 <- result{tok, err}
+		done1 <- tokenResult{tok, err}
 	}()
 	<-accStore.entered
 
@@ -432,13 +437,10 @@ func TestAuthorizerRefreshBeforeInFlightCommit(t *testing.T) {
 	ts := newAuthorizerStore(t, oauth2.AccessTokenFile, accStore, "Bearer")
 	auth := ts.Authorizer(ctx, mgr, "alice", "p")
 
-	got1 := make(chan *xoauth2.Token, 1)
+	done1 := make(chan tokenResult, 1)
 	go func() {
 		tok, err := auth.Token()
-		if err != nil {
-			t.Errorf("Token 1: %v", err)
-		}
-		got1 <- tok
+		done1 <- tokenResult{tok, err}
 	}()
 	<-accStore.entered
 
@@ -454,8 +456,8 @@ func TestAuthorizerRefreshBeforeInFlightCommit(t *testing.T) {
 	}
 	accStore.unblock()
 
-	if tok := <-got1; tok == nil || tok.AccessToken != "access-refreshed" {
-		t.Fatalf("in-flight Token = %v, want access-refreshed", tok)
+	if r := <-done1; r.err != nil || r.tok.AccessToken != "access-refreshed" {
+		t.Fatalf("in-flight Token = %v, %v, want access-refreshed", r.tok, r.err)
 	}
 	tok, err := auth.Token()
 	if err != nil || tok.AccessToken != "access-refreshed" {
@@ -471,6 +473,7 @@ func TestAuthorizerLateInvalidateOfOlderToken(t *testing.T) {
 	mgr, idp := newRefreshTestManager(t)
 	ts := newAuthorizerStore(t, oauth2.AccessTokenFile, objstore.NewMemory(), "Bearer")
 	auth := ts.Authorizer(ctx, mgr, "alice", "p")
+	idp.setRefreshedAccess(func(n int) string { return fmt.Sprintf("access-refreshed-%d", n) })
 
 	older, err := auth.Token()
 	if err != nil {
@@ -478,8 +481,8 @@ func TestAuthorizerLateInvalidateOfOlderToken(t *testing.T) {
 	}
 	auth.Invalidate(older)
 	newer, err := auth.Token()
-	if err != nil || newer.AccessToken != "access-refreshed" {
-		t.Fatalf("Token = %v, %v, want access-refreshed", newer, err)
+	if err != nil || newer.AccessToken != "access-refreshed-1" {
+		t.Fatalf("Token = %v, %v, want access-refreshed-1", newer, err)
 	}
 
 	// The newer token is rejected too, and then a late 401 for the older
@@ -487,11 +490,36 @@ func TestAuthorizerLateInvalidateOfOlderToken(t *testing.T) {
 	// which is the one stored.
 	auth.Invalidate(newer)
 	auth.Invalidate(older)
-	if _, err := auth.Token(); err != nil {
-		t.Fatal(err)
+	tok, err := auth.Token()
+	if err != nil || tok.AccessToken != "access-refreshed-2" {
+		t.Fatalf("Token = %v, %v, want access-refreshed-2: the rejected token was used again", tok, err)
 	}
 	if calls := idp.refreshCalls(); calls != 2 {
-		t.Fatalf("refresh calls = %d, want 2: the rejected token was used again", calls)
+		t.Fatalf("refresh calls = %d, want 2", calls)
+	}
+}
+
+func TestAuthorizerReissuedRejectedToken(t *testing.T) {
+	ctx := t.Context()
+	mgr, _ := newRefreshTestManager(t)
+	ts := newAuthorizerStore(t, oauth2.AccessTokenFile, objstore.NewMemory(), "Bearer")
+	auth := ts.Authorizer(ctx, mgr, "alice", "p")
+
+	stale, err := auth.Token()
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth.Invalidate(stale)
+	refreshed, err := auth.Token()
+	if err != nil || refreshed.AccessToken != "access-refreshed" {
+		t.Fatalf("Token = %v, %v, want access-refreshed", refreshed, err)
+	}
+
+	// The provider issues the rejected token again on every refresh: it must
+	// not be returned.
+	auth.Invalidate(refreshed)
+	if tok, err := auth.Token(); err == nil {
+		t.Fatalf("Token = %v, want an error since every token obtained was rejected", tok.AccessToken)
 	}
 }
 
