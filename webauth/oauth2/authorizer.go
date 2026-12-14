@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sync"
 
 	"cloudeng.io/logging/ctxlog"
@@ -37,9 +38,13 @@ type Authorizer struct {
 	// gen is incremented whenever current or rejected changes, so that a
 	// token call, which uses the store without holding mu, can tell whether
 	// the token it obtained is out of date.
-	gen      uint64
-	current  *xoauth2.Token // the token last obtained, nil if there is none
-	rejected string         // an access token that was rejected, to remove from the store
+	gen     uint64
+	current *xoauth2.Token // the token last obtained, nil if there is none
+	// rejected holds the access tokens rejected since current was last
+	// obtained, to remove from the store. It is a set rather than a single
+	// token, since a late rejection of an older token must not displace that
+	// of the one that is stored.
+	rejected []string
 }
 
 // Authorizer returns an Authorizer for user and provider backed by s and mgr.
@@ -75,7 +80,9 @@ func (a *Authorizer) Invalidate(tok *xoauth2.Token) {
 		return
 	}
 	a.current = nil
-	a.rejected = tok.AccessToken
+	if !slices.Contains(a.rejected, tok.AccessToken) {
+		a.rejected = append(a.rejected, tok.AccessToken)
+	}
 	a.gen++
 }
 
@@ -132,13 +139,13 @@ func (a *Authorizer) tokenOnce(ctx context.Context) (tok *xoauth2.Token, retry b
 		a.mu.Unlock()
 		return &ret, false, nil
 	}
-	rejected, gen := a.rejected, a.gen
+	rejected, gen := slices.Clone(a.rejected), a.gen
 	a.mu.Unlock()
 
-	if rejected != "" {
-		if err := a.store.InvalidateAccessToken(ctx, a.user, a.provider, rejected); err != nil {
-			// The rejected token is still stored and would be returned again,
-			// so fail and try again on the next call.
+	for _, r := range rejected {
+		if err := a.store.InvalidateAccessToken(ctx, a.user, a.provider, r); err != nil {
+			// The rejected token may still be stored and would be returned
+			// again, so fail and try again on the next call.
 			return nil, false, fmt.Errorf("oauth2: failed to invalidate rejected access token for %q: %w", a.provider, err)
 		}
 	}
@@ -157,13 +164,13 @@ func (a *Authorizer) tokenOnce(ctx context.Context) (tok *xoauth2.Token, retry b
 	defer a.mu.Unlock()
 	switch {
 	case a.gen == gen:
-		a.rejected = ""
+		a.rejected = nil
 		a.current = tok
 		a.gen++
 	case a.current != nil && unexpired(a.current.Expiry, now):
 		ret := *a.current
 		return &ret, false, nil
-	case a.rejected != "" && a.rejected == tok.AccessToken:
+	case slices.Contains(a.rejected, tok.AccessToken):
 		return nil, true, nil
 	}
 	ret := *tok
@@ -176,6 +183,11 @@ func (a *Authorizer) tokenOnce(ctx context.Context) (tok *xoauth2.Token, retry b
 // see Invalidate, and sends the request once more with a new token, unless
 // its body cannot be sent again because req.GetBody is nil. The request is not
 // modified: a clone of it is sent.
+//
+// Since every 401 response invalidates the token used, a server that rejects
+// even newly issued tokens, for example because consent was revoked or the
+// token lacks a scope it requires, causes a refresh for every request; callers
+// should stop sending requests that keep failing this way.
 func (a *Authorizer) Transport(base http.RoundTripper) http.RoundTripper {
 	if base == nil {
 		base = http.DefaultTransport

@@ -7,6 +7,7 @@ package oauth2_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -349,22 +350,31 @@ func TestAuthorizerTransportUnreplayableBody(t *testing.T) {
 // blockingGetStore is an objstore.Store whose first Get of key, once it has
 // read the stored value, closes entered and waits for release, so that a test
 // can change what is stored, or the Authorizer's state, while a token call is
-// in flight. Other Gets are not blocked.
+// in flight. Other Gets are not blocked. The blocked Get is released when the
+// test ends, if the test has not released it, so that it does not leak.
 type blockingGetStore struct {
 	objstore.Store
-	key     string
-	calls   atomic.Int64
-	entered chan struct{}
-	release chan struct{}
+	key         string
+	calls       atomic.Int64
+	entered     chan struct{}
+	release     chan struct{}
+	releaseOnce sync.Once
 }
 
-func newBlockingGetStore(key string) *blockingGetStore {
-	return &blockingGetStore{
+func newBlockingGetStore(t *testing.T, key string) *blockingGetStore {
+	s := &blockingGetStore{
 		Store:   objstore.NewMemory(),
 		key:     key,
 		entered: make(chan struct{}),
 		release: make(chan struct{}),
 	}
+	t.Cleanup(s.unblock)
+	return s
+}
+
+// unblock releases the blocked Get; it may be called more than once.
+func (s *blockingGetStore) unblock() {
+	s.releaseOnce.Do(func() { close(s.release) })
 }
 
 func (s *blockingGetStore) Get(ctx context.Context, key string) ([]byte, objstore.Version, error) {
@@ -379,7 +389,7 @@ func (s *blockingGetStore) Get(ctx context.Context, key string) ([]byte, objstor
 func TestAuthorizerInvalidateBeforeInFlightCommit(t *testing.T) {
 	ctx := t.Context()
 	mgr, idp := newRefreshTestManager(t)
-	accStore := newBlockingGetStore((&oauth2.TokenStore{}).AccessTokenKey("p", "alice"))
+	accStore := newBlockingGetStore(t, (&oauth2.TokenStore{}).AccessTokenKey("p", "alice"))
 	ts := newAuthorizerStore(t, oauth2.AccessTokenFile, accStore, "Bearer")
 	auth := ts.Authorizer(ctx, mgr, "alice", "p")
 
@@ -399,7 +409,7 @@ func TestAuthorizerInvalidateBeforeInFlightCommit(t *testing.T) {
 		t.Fatalf("Token 2 = %v, %v, want stale-access", stale, err)
 	}
 	auth.Invalidate(stale)
-	close(accStore.release)
+	accStore.unblock()
 	// The in-flight call loaded the stale token before it was rejected: it
 	// must not return it.
 	if r := <-done1; r.err != nil || r.tok.AccessToken != "access-refreshed" {
@@ -418,7 +428,7 @@ func TestAuthorizerInvalidateBeforeInFlightCommit(t *testing.T) {
 func TestAuthorizerRefreshBeforeInFlightCommit(t *testing.T) {
 	ctx := t.Context()
 	mgr, idp := newRefreshTestManager(t)
-	accStore := newBlockingGetStore((&oauth2.TokenStore{}).AccessTokenKey("p", "alice"))
+	accStore := newBlockingGetStore(t, (&oauth2.TokenStore{}).AccessTokenKey("p", "alice"))
 	ts := newAuthorizerStore(t, oauth2.AccessTokenFile, accStore, "Bearer")
 	auth := ts.Authorizer(ctx, mgr, "alice", "p")
 
@@ -442,7 +452,7 @@ func TestAuthorizerRefreshBeforeInFlightCommit(t *testing.T) {
 	if err != nil || refreshed.AccessToken != "access-refreshed" {
 		t.Fatalf("Token 3 = %v, %v, want access-refreshed", refreshed, err)
 	}
-	close(accStore.release)
+	accStore.unblock()
 
 	if tok := <-got1; tok == nil || tok.AccessToken != "access-refreshed" {
 		t.Fatalf("in-flight Token = %v, want access-refreshed", tok)
@@ -453,5 +463,88 @@ func TestAuthorizerRefreshBeforeInFlightCommit(t *testing.T) {
 	}
 	if calls := idp.refreshCalls(); calls != 1 {
 		t.Fatalf("refresh calls = %d, want 1", calls)
+	}
+}
+
+func TestAuthorizerLateInvalidateOfOlderToken(t *testing.T) {
+	ctx := t.Context()
+	mgr, idp := newRefreshTestManager(t)
+	ts := newAuthorizerStore(t, oauth2.AccessTokenFile, objstore.NewMemory(), "Bearer")
+	auth := ts.Authorizer(ctx, mgr, "alice", "p")
+
+	older, err := auth.Token()
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth.Invalidate(older)
+	newer, err := auth.Token()
+	if err != nil || newer.AccessToken != "access-refreshed" {
+		t.Fatalf("Token = %v, %v, want access-refreshed", newer, err)
+	}
+
+	// The newer token is rejected too, and then a late 401 for the older
+	// one arrives: it must not displace the rejection of the newer one,
+	// which is the one stored.
+	auth.Invalidate(newer)
+	auth.Invalidate(older)
+	if _, err := auth.Token(); err != nil {
+		t.Fatal(err)
+	}
+	if calls := idp.refreshCalls(); calls != 2 {
+		t.Fatalf("refresh calls = %d, want 2: the rejected token was used again", calls)
+	}
+}
+
+// rejectingStore is an objstore.Store that, whenever an access token for key
+// is read or written, reports it as rejected to auth, as if a server rejected
+// every token while it is being obtained.
+type rejectingStore struct {
+	objstore.Store
+	key  string
+	auth atomic.Pointer[oauth2.Authorizer]
+}
+
+func (s *rejectingStore) reject(key string, data []byte) {
+	auth := s.auth.Load()
+	if key != s.key || auth == nil {
+		return
+	}
+	var cached oauth2.CachedAccessToken
+	if json.Unmarshal(data, &cached) != nil || len(cached.AccessToken) == 0 {
+		return
+	}
+	auth.Invalidate(&xoauth2.Token{AccessToken: string(cached.AccessToken)})
+}
+
+func (s *rejectingStore) Get(ctx context.Context, key string) ([]byte, objstore.Version, error) {
+	data, ver, err := s.Store.Get(ctx, key)
+	if err == nil {
+		s.reject(key, data)
+	}
+	return data, ver, err
+}
+
+func (s *rejectingStore) Put(ctx context.Context, key string, data []byte, opts objstore.PutOptions) (objstore.Version, error) {
+	ver, err := s.Store.Put(ctx, key, data, opts)
+	if err == nil {
+		s.reject(key, data)
+	}
+	return ver, err
+}
+
+func TestAuthorizerTokenAttemptsExhausted(t *testing.T) {
+	ctx := t.Context()
+	mgr, _ := newRefreshTestManager(t)
+	store := &rejectingStore{
+		Store: objstore.NewMemory(),
+		key:   (&oauth2.TokenStore{}).AccessTokenKey("p", "alice"),
+	}
+	ts := newAuthorizerStore(t, oauth2.AccessTokenFile, store, "Bearer")
+	auth := ts.Authorizer(ctx, mgr, "alice", "p")
+	store.auth.Store(auth)
+
+	tok, err := auth.Token()
+	if err == nil || !strings.Contains(err.Error(), "was rejected each of the 3 times") {
+		t.Fatalf("Token = %v, %v, want an error after 3 attempts", tok, err)
 	}
 }

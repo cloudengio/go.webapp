@@ -419,6 +419,11 @@ see Invalidate, and sends the request once more with a new token, unless
 its body cannot be sent again because req.GetBody is nil. The request is not
 modified: a clone of it is sent.
 
+Since every 401 response invalidates the token used, a server that rejects
+even newly issued tokens, for example because consent was revoked or the
+token lacks a scope it requires, causes a refresh for every request; callers
+should stop sending requests that keep failing this way.
+
 
 ```go
 func (a *Authorizer) WithAuthorization(ctx context.Context, req *http.Request) error
