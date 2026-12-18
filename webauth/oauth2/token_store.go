@@ -378,31 +378,65 @@ func (s *TokenStore) saveAccessToken(ctx context.Context, user, provider string,
 	return nil
 }
 
-// LoadRefreshToken retrieves the stored refresh token for user and provider.
-func (s *TokenStore) LoadRefreshToken(ctx context.Context, user, provider string) (*xoauth2.Token, bool, error) {
+// loadRefreshRecord reads and parses the stored refresh token record for
+// user and provider. The caller must clear the returned record.
+func (s *TokenStore) loadRefreshRecord(ctx context.Context, user, provider string) (storedRefreshToken, bool, error) {
 	if s.RefreshStore == nil {
-		return nil, false, fmt.Errorf("no refresh token store configured")
+		return storedRefreshToken{}, false, fmt.Errorf("no refresh token store configured")
 	}
 	data, _, err := s.RefreshStore.Get(ctx, s.refreshKey(provider, user))
 	if err != nil {
 		if errors.Is(err, objstore.ErrNotExist) {
-			return nil, false, nil
+			return storedRefreshToken{}, false, nil
 		}
-		return nil, false, err
+		return storedRefreshToken{}, false, err
 	}
 	defer clear(data)
 	var rec storedRefreshToken
 	if err := json.Unmarshal(data, &rec); err != nil {
-		return nil, false, fmt.Errorf("failed to parse stored refresh token: %w", err)
+		rec.clear() // the token may have been decoded before the error.
+		return storedRefreshToken{}, false, fmt.Errorf("failed to parse stored refresh token: %w", err)
 	}
-	defer rec.clear()
 	if err := checkTokenProvider(rec.Provider, provider); err != nil {
+		rec.clear()
+		return storedRefreshToken{}, false, err
+	}
+	return rec, true, nil
+}
+
+// LoadRefreshToken retrieves the stored refresh token for user and provider.
+func (s *TokenStore) LoadRefreshToken(ctx context.Context, user, provider string) (*xoauth2.Token, bool, error) {
+	rec, ok, err := s.loadRefreshRecord(ctx, user, provider)
+	if err != nil || !ok {
 		return nil, false, err
 	}
+	defer rec.clear()
 	return &xoauth2.Token{
 		RefreshToken: string(rec.RefreshToken),
 		TokenType:    rec.TokenType,
 	}, true, nil
+}
+
+// HasRefreshToken reports whether a refresh token is stored for user and
+// provider without returning it, so that callers which only need to check
+// for its presence do not retain a copy of the token.
+func (s *TokenStore) HasRefreshToken(ctx context.Context, user, provider string) (bool, error) {
+	rec, ok, err := s.loadRefreshRecord(ctx, user, provider)
+	rec.clear()
+	return ok, err
+}
+
+// HasValidAccessToken reports whether an access token that has not expired,
+// see CachedAccessToken.Valid, is cached for user and provider, without
+// returning it. Use LoadAccessToken to distinguish an expired token from a
+// missing one.
+func (s *TokenStore) HasValidAccessToken(ctx context.Context, user, provider string) (bool, error) {
+	cached, ok, err := s.LoadAccessToken(ctx, user, provider)
+	defer cached.Clear()
+	if err != nil || !ok {
+		return false, err
+	}
+	return cached.Valid(s.now()), nil
 }
 
 // LoadAccessToken retrieves the cached access token for user and provider.
