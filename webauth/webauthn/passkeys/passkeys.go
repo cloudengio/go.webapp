@@ -6,7 +6,9 @@
 package passkeys
 
 import (
+	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -28,9 +30,17 @@ type WebAuthn interface {
 	FinishPasskeyLogin(handler webauthn.DiscoverableUserHandler, session webauthn.SessionData, request *http.Request) (user webauthn.User, credential *webauthn.Credential, err error)
 }
 
-// EmailValidator defines an interface for validating email addresses.
+// ErrAlreadyRegistered may be returned, possibly wrapped, by an
+// EmailValidator to refuse an email address that is already registered,
+// which the Handler reports as a conflict rather than as a bad request.
+var ErrAlreadyRegistered = errors.New("passkeys: already registered")
+
+// EmailValidator defines an interface for validating the email address
+// supplied when a user begins to register. An error refuses the
+// registration: one wrapping ErrAlreadyRegistered with http.StatusConflict,
+// any other with http.StatusBadRequest.
 type EmailValidator interface {
-	Validate(email string) error
+	Validate(ctx context.Context, email string) error
 }
 
 // Handler provides http Handlers that implement passkey registration and authentication
@@ -49,6 +59,8 @@ type options struct {
 	emailValidator       EmailValidator
 	mediationRequirement protocol.CredentialMediationRequirement
 	registrationOptions  []webauthn.RegistrationOption
+	newUserID            func(context.Context) (UserID, error)
+	loginOnRegistration  bool
 }
 
 // HandlerOption represents an option for configuring the Handler.
@@ -83,6 +95,24 @@ func WithRegistrationOptions(opts ...webauthn.RegistrationOption) HandlerOption 
 	}
 }
 
+// WithNewUserID sets the function that chooses the ID of a user who begins
+// to register, eg. by allocating the primary key of their record. The
+// default is NewRandomUserID. See UserID for what is required of an ID.
+func WithNewUserID(fn func(context.Context) (UserID, error)) HandlerOption {
+	return func(o *options) {
+		o.newUserID = fn
+	}
+}
+
+// WithLoginOnRegistration logs in a user who finishes registering, by calling
+// the LoginManager's UserAuthenticated, so that they are not asked to use
+// the passkey they have just created straight away.
+func WithLoginOnRegistration(login bool) HandlerOption {
+	return func(o *options) {
+		o.loginOnRegistration = login
+	}
+}
+
 // WithSessionCookieScopeAndDuration sets the session cookie's scope (domain, path)
 // and duration.
 func WithSessionCookieScopeAndDuration(ck cookies.ScopeAndDuration) HandlerOption {
@@ -107,6 +137,9 @@ func NewHandler(w WebAuthn, sm SessionManager, um UserDatabase, lm LoginManager,
 	if h.opts.logger == nil {
 		h.opts.logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
+	if h.opts.newUserID == nil {
+		h.opts.newUserID = func(context.Context) (UserID, error) { return NewRandomUserID() }
+	}
 
 	return h
 }
@@ -127,6 +160,7 @@ type BeginRegistrationRequest struct {
 // It expects a request with a JSON body containing the user's email address.
 func (h *Handler) BeginRegistration(rw http.ResponseWriter, r *http.Request) {
 	var req BeginRegistrationRequest
+	ctx := r.Context()
 	logger := h.opts.logger.With("method", "BeginRegistration")
 
 	if err := BeginRegistrationEndpoint.ParseRequest(rw, r, &req); err != nil {
@@ -136,14 +170,25 @@ func (h *Handler) BeginRegistration(rw http.ResponseWriter, r *http.Request) {
 	}
 
 	if h.opts.emailValidator != nil {
-		if err := h.opts.emailValidator.Validate(req.Email); err != nil {
+		if err := h.opts.emailValidator.Validate(ctx, req.Email); err != nil {
+			if errors.Is(err, ErrAlreadyRegistered) {
+				logger.Info("email address already registered", "email", req.Email)
+				jsonapi.WriteErrorMsg(rw, "already registered", http.StatusConflict)
+				return
+			}
 			logger.Error("invalid email address", "email", req.Email, "err", err.Error())
 			jsonapi.WriteErrorMsg(rw, "invalid email address", http.StatusBadRequest)
 			return
 		}
 	}
 
-	user, err := NewUser(req.Email, req.DisplayName)
+	uid, err := h.opts.newUserID(ctx)
+	if err != nil {
+		logger.Error("failed to allocate user ID", "err", err.Error())
+		jsonapi.WriteErrorMsg(rw, "failed to create user", http.StatusInternalServerError)
+		return
+	}
+	user, err := NewUser(uid, req.Email, req.DisplayName)
 	if err != nil {
 		logger.Error("failed to create user", "err", err.Error())
 		jsonapi.WriteErrorMsg(rw, "failed to create user", http.StatusInternalServerError)
@@ -158,15 +203,10 @@ func (h *Handler) BeginRegistration(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tmpKey, exists, err := h.sm.Registering(user, session)
+	tmpKey, err := h.sm.Registering(ctx, user, session)
 	if err != nil {
 		logger.Error("failed to begin registration", "err", err.Error())
 		jsonapi.WriteErrorMsg(rw, "failed to begin registration", http.StatusInternalServerError)
-		return
-	}
-	if exists {
-		logger.Error("user already registered", "webauthn_name", user.WebAuthnName())
-		jsonapi.WriteErrorMsg(rw, "user already registered", http.StatusConflict)
 		return
 	}
 
@@ -197,7 +237,11 @@ func webauthError(err error) slog.Attr {
 	return slog.Attr{}
 }
 
+// FinishRegistration completes the registration begun by BeginRegistration,
+// storing the user with their new credential and, if WithLoginOnRegistration
+// is set, logging them in.
 func (h *Handler) FinishRegistration(rw http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	logger := h.opts.logger.With("method", "FinishRegistration")
 
 	sessionKey, ok := RegistrationCookie.ReadAndClear(rw, r)
@@ -207,15 +251,14 @@ func (h *Handler) FinishRegistration(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, sessionData, err := h.sm.Registered(sessionKey)
+	user, sessionData, err := h.sm.Registered(ctx, sessionKey)
 	if err != nil {
-		logger.Error("failed to retrieve session data", "session_key", sessionKey, "error", err.Error())
-		jsonapi.WriteErrorMsg(rw, "failed to retrieve session data", http.StatusInternalServerError)
+		writeSessionError(rw, logger, err)
 		return
 	}
 
 	if user == nil || sessionData == nil {
-		logger.Error("invalid session data", "session_key", sessionKey)
+		logger.Error("invalid session data")
 		jsonapi.WriteErrorMsg(rw, "invalid session data", http.StatusBadRequest)
 		return
 	}
@@ -228,10 +271,19 @@ func (h *Handler) FinishRegistration(rw http.ResponseWriter, r *http.Request) {
 
 	user.AddCredential(*cred)
 
-	if err := h.um.Store(user); err != nil {
+	if err := h.um.Store(ctx, user); err != nil {
 		logger.Error("failed to store user", "error", err.Error())
 		jsonapi.WriteErrorMsg(rw, "failed to store user", http.StatusInternalServerError)
 		return
+	}
+
+	if h.opts.loginOnRegistration {
+		if err := h.lm.UserAuthenticated(r, rw, user.ID()); err != nil {
+			// The user is registered, and can log in with their passkey.
+			logger.Error("failed to log in registered user", "user_id", user.ID().String(), "error", err.Error())
+			jsonapi.WriteErrorMsg(rw, "registered, but failed to log in", http.StatusInternalServerError)
+			return
+		}
 	}
 
 	logger.Info("registration successful", "user_id", user.ID(), "webauthn_name", user.WebAuthnName())
@@ -243,7 +295,7 @@ func (h *Handler) FinishRegistration(rw http.ResponseWriter, r *http.Request) {
 // the options for the authentication request.
 var BeginDiscoverableAuthenticationEndpoint = jsonapi.Endpoint[struct{}, *protocol.CredentialAssertion]{}
 
-func (h *Handler) BeginDiscoverableAuthentication(rw http.ResponseWriter, _ *http.Request) {
+func (h *Handler) BeginDiscoverableAuthentication(rw http.ResponseWriter, r *http.Request) {
 	logger := h.opts.logger.With("method", "BeginDiscoverableAuthentication")
 
 	options, session, err := h.w.BeginDiscoverableMediatedLogin(protocol.MediationDefault)
@@ -252,7 +304,7 @@ func (h *Handler) BeginDiscoverableAuthentication(rw http.ResponseWriter, _ *htt
 		jsonapi.WriteErrorMsg(rw, "failed to begin discoverable authentication", http.StatusInternalServerError)
 		return
 	}
-	tmpKey, err := h.sm.Authenticating(session)
+	tmpKey, err := h.sm.Authenticating(r.Context(), session)
 	if err != nil {
 		logger.Error("failed to begin authenticating", "error", err.Error())
 		jsonapi.WriteErrorMsg(rw, "failed to begin authenticating", http.StatusInternalServerError)
@@ -268,7 +320,7 @@ func (h *Handler) BeginDiscoverableAuthentication(rw http.ResponseWriter, _ *htt
 		logger.Error("failed to write response", "error", err.Error())
 		return
 	}
-	logger.Info("discoverable authentication started", "tmp_key", tmpKey)
+	logger.Info("discoverable authentication started")
 }
 
 // FinishAuthenticationEndpoint represents the endpoint for finishing the authentication process.
@@ -279,7 +331,12 @@ func (h *Handler) BeginDiscoverableAuthentication(rw http.ResponseWriter, _ *htt
 // but serves to document the endpoint.
 var FinishAuthenticationEndpoint = jsonapi.Endpoint[struct{}, struct{}]{}
 
+// FinishAuthentication completes the authentication begun by
+// BeginDiscoverableAuthentication, logging the user in with the
+// LoginManager. A passkey that cannot be verified, or that belongs to no
+// known user, is reported as http.StatusUnauthorized.
 func (h *Handler) FinishAuthentication(rw http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	logger := h.opts.logger.With("method", "FinishAuthentication")
 
 	sessionKey, ok := AuthenticationCookie.ReadAndClear(rw, r)
@@ -289,20 +346,19 @@ func (h *Handler) FinishAuthentication(rw http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	session, err := h.sm.Authenticated(sessionKey)
+	session, err := h.sm.Authenticated(ctx, sessionKey)
 	if err != nil {
-		logger.Error("failed to retrieve session data", "session_key", sessionKey, "error", err.Error())
-		jsonapi.WriteErrorMsg(rw, "failed to retrieve session data", http.StatusInternalServerError)
+		writeSessionError(rw, logger, err)
 		return
 	}
 
 	handler := func(_, userHandle []byte) (webauthn.User, error) {
-		uid, err := UserIDFromBytes(userHandle)
+		uid, err := NewUserID(userHandle)
 		if err != nil {
-			logger.Error("invalid user handle", "user_handle", userHandle, "error", err.Error())
+			logger.Error("invalid user handle", "error", err.Error())
 			return nil, fmt.Errorf("invalid user handle: %w", err)
 		}
-		user, err := h.um.Lookup(uid)
+		user, err := h.um.Lookup(ctx, uid)
 		if err != nil {
 			logger.Error("failed to lookup user", "user_id", uid.String(), "error", err.Error())
 			return nil, fmt.Errorf("failed to lookup user: %w", err)
@@ -311,8 +367,8 @@ func (h *Handler) FinishAuthentication(rw http.ResponseWriter, r *http.Request) 
 	}
 	user, cred, err := h.w.FinishPasskeyLogin(handler, *session, r)
 	if err != nil {
-		logger.Error("failed to finish discoverable login", "error", err.Error())
-		jsonapi.WriteErrorMsg(rw, "failed to finish discoverable login", http.StatusInternalServerError)
+		logger.Error("failed to finish discoverable login", "error", err.Error(), webauthError(err))
+		jsonapi.WriteErrorMsg(rw, "authentication failed", http.StatusUnauthorized)
 		return
 	}
 
@@ -328,7 +384,7 @@ func (h *Handler) FinishAuthentication(rw http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if err := h.um.Store(pu); err != nil {
+	if err := h.um.Store(ctx, pu); err != nil {
 		logger.Error("failed to store user", "user_id", pu.ID().String(), "error", err.Error())
 		jsonapi.WriteErrorMsg(rw, "failed to store user", http.StatusInternalServerError)
 		return
@@ -355,11 +411,30 @@ func (h *Handler) VerifyAuthentication(rw http.ResponseWriter, r *http.Request) 
 		jsonapi.WriteErrorMsg(rw, "failed to authenticate user", http.StatusUnauthorized)
 		return
 	}
-	user, err := h.um.Lookup(uid)
+	user, err := h.um.Lookup(r.Context(), uid)
+	if errors.Is(err, ErrUserNotFound) {
+		logger.Info("authenticated user no longer exists", "user_id", uid.String())
+		jsonapi.WriteErrorMsg(rw, "failed to authenticate user", http.StatusUnauthorized)
+		return
+	}
 	if err != nil {
 		logger.Error("failed to lookup user", "user_id", uid.String(), "error", err.Error())
 		jsonapi.WriteErrorMsg(rw, "failed to lookup user", http.StatusInternalServerError)
 		return
 	}
 	logger.Info("user authenticated", "user_id", uid.String(), "webauthn_name", user.WebAuthnName())
+}
+
+// writeSessionError reports a failure to retrieve a ceremony's state: one
+// that does not exist, has expired or was already used is the client's
+// problem, anything else the server's. The session key is never logged,
+// since until it expires it can be used to finish the ceremony.
+func writeSessionError(rw http.ResponseWriter, logger *slog.Logger, err error) {
+	if errors.Is(err, ErrSessionNotFound) {
+		logger.Info("session not found or expired")
+		jsonapi.WriteErrorMsg(rw, "session not found or expired", http.StatusBadRequest)
+		return
+	}
+	logger.Error("failed to retrieve session data", "error", err.Error())
+	jsonapi.WriteErrorMsg(rw, "failed to retrieve session data", http.StatusInternalServerError)
 }

@@ -146,12 +146,12 @@ func TestPasskeysServer(t *testing.T) {
 	// Run tests for registration and login.
 	regResult := testPasskeyRegistration(ctx, t)
 
-	uid, err := passkeys.UserIDFromString(regResult.UserHandle)
+	uid, err := passkeys.ParseUserID(regResult.UserHandle)
 	if err != nil {
 		t.Fatalf("Failed to get user ID from string: %v", err)
 	}
 
-	user, err := db.Lookup(uid)
+	user, err := db.Lookup(ctx, uid)
 	if err != nil {
 		t.Fatalf("Failed to lookup user: %v", err)
 	}

@@ -99,7 +99,7 @@ func (m JWTCookieLoginManager) UserAuthenticated(r *http.Request, rw http.Respon
 func (m JWTCookieLoginManager) AuthenticateUser(r *http.Request) (UserID, error) {
 	tokenString, ok := m.LoginCookie.Read(r)
 	if !ok {
-		return nil, errors.New("missing authentication cookie")
+		return UserID{}, errors.New("missing authentication cookie")
 	}
 	validationOptions := []jwt.ValidateOption{jwt.WithIssuer(m.issuer)}
 	for _, aud := range m.audience {
@@ -107,15 +107,11 @@ func (m JWTCookieLoginManager) AuthenticateUser(r *http.Request) (UserID, error)
 	}
 	token, err := m.validator.ParseAndValidate(r.Context(), []byte(tokenString), validationOptions...)
 	if err != nil {
-		return nil, err
+		return UserID{}, err
 	}
 	subject, ok := token.Subject()
 	if !ok {
-		return nil, errors.New("missing subject")
+		return UserID{}, errors.New("missing subject")
 	}
-	uid, err := UserIDFromString(subject)
-	if err != nil {
-		return nil, err
-	}
-	return uid, nil
+	return ParseUserID(subject)
 }

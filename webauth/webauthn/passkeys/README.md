@@ -20,6 +20,27 @@ const (
 )
 ```
 
+### DefaultSessionPrefix
+```go
+const DefaultSessionPrefix = "passkeys/sessions"
+```
+DefaultSessionPrefix is the key prefix used when WithSessionPrefix is not
+supplied.
+
+### DefaultSessionTTL
+```go
+const DefaultSessionTTL = 5 * time.Minute
+```
+DefaultSessionTTL is how long a ceremony's state is kept when WithSessionTTL
+is not supplied.
+
+### MaxUserIDLength
+```go
+const MaxUserIDLength = 64
+```
+MaxUserIDLength is the maximum length, in bytes, of a UserID, which is the
+limit WebAuthn places on a user handle.
+
 
 
 ## Variables
@@ -42,6 +63,34 @@ BeginRegistrationEndpoint = jsonapi.Endpoint[
 ```
 BeginRegistrationEndpoint represents the endpoint for beginning the
 registration process.
+
+### ErrAlreadyRegistered
+```go
+ErrAlreadyRegistered = errors.New("passkeys: already registered")
+
+```
+ErrAlreadyRegistered may be returned, possibly wrapped, by an EmailValidator
+to refuse an email address that is already registered, which the Handler
+reports as a conflict rather than as a bad request.
+
+### ErrSessionNotFound
+```go
+ErrSessionNotFound = errors.New("passkeys: session not found or expired")
+
+```
+ErrSessionNotFound is returned, possibly wrapped, by the SessionManager
+methods that end a ceremony when the session does not exist, has expired or
+has already been used. The Handler treats it as a bad request rather than as
+an internal error.
+
+### ErrUserNotFound
+```go
+ErrUserNotFound = errors.New("passkeys: user not found")
+
+```
+ErrUserNotFound is returned, possibly wrapped, by UserDatabase.Lookup for a
+user that does not exist. The Handler treats it as a failure to authenticate
+rather than as an internal error.
 
 ### FinishAuthenticationEndpoint
 ```go
@@ -96,10 +145,13 @@ email address and display name.
 ### Type EmailValidator
 ```go
 type EmailValidator interface {
-	Validate(email string) error
+	Validate(ctx context.Context, email string) error
 }
 ```
-EmailValidator defines an interface for validating email addresses.
+EmailValidator defines an interface for validating the email address
+supplied when a user begins to register. An error refuses the registration:
+one wrapping ErrAlreadyRegistered with http.StatusConflict, any other with
+http.StatusBadRequest.
 
 
 ### Type Handler
@@ -125,7 +177,7 @@ implementation, session and user managers.
 ### Methods
 
 ```go
-func (h *Handler) BeginDiscoverableAuthentication(rw http.ResponseWriter, _ *http.Request)
+func (h *Handler) BeginDiscoverableAuthentication(rw http.ResponseWriter, r *http.Request)
 ```
 
 
@@ -139,11 +191,18 @@ request with a JSON body containing the user's email address.
 ```go
 func (h *Handler) FinishAuthentication(rw http.ResponseWriter, r *http.Request)
 ```
+FinishAuthentication completes the authentication begun by
+BeginDiscoverableAuthentication, logging the user in with the LoginManager.
+A passkey that cannot be verified, or that belongs to no known user,
+is reported as http.StatusUnauthorized.
 
 
 ```go
 func (h *Handler) FinishRegistration(rw http.ResponseWriter, r *http.Request)
 ```
+FinishRegistration completes the registration begun by BeginRegistration,
+storing the user with their new credential and, if WithLoginOnRegistration
+is set, logging them in.
 
 
 ```go
@@ -175,9 +234,25 @@ output.
 
 
 ```go
+func WithLoginOnRegistration(login bool) HandlerOption
+```
+WithLoginOnRegistration logs in a user who finishes registering, by calling
+the LoginManager's UserAuthenticated, so that they are not asked to use the
+passkey they have just created straight away.
+
+
+```go
 func WithMediation(mediation protocol.CredentialMediationRequirement) HandlerOption
 ```
 WithMediation sets the mediation requirement for the handler.
+
+
+```go
+func WithNewUserID(fn func(context.Context) (UserID, error)) HandlerOption
+```
+WithNewUserID sets the function that chooses the ID of a user who begins to
+register, eg. by allocating the primary key of their record. The default is
+NewRandomUserID. See UserID for what is required of an ID.
 
 
 ```go
@@ -257,47 +332,32 @@ authenticated using a passkey.
 ### Type RAMUserDatabase
 ```go
 type RAMUserDatabase struct {
+	*SessionStore
 	// contains filtered or unexported fields
 }
 ```
+RAMUserDatabase is an in-memory UserDatabase and SessionManager, for tests
+and examples.
 
 ### Functions
 
 ```go
 func NewRAMUserDatabase() *RAMUserDatabase
 ```
+NewRAMUserDatabase returns an empty RAMUserDatabase, whose sessions are kept
+by NewMemorySessionStore.
 
 
 
 ### Methods
 
 ```go
-func (sm RAMUserDatabase) Authenticated(tmpKey string) (sessionData *webauthn.SessionData, err error)
+func (um RAMUserDatabase) Lookup(_ context.Context, uid UserID) (*User, error)
 ```
 
 
 ```go
-func (sm RAMUserDatabase) Authenticating(sessionData *webauthn.SessionData) (tmpKey string, err error)
-```
-
-
-```go
-func (um RAMUserDatabase) Lookup(userID UserID) (*User, error)
-```
-
-
-```go
-func (sm RAMUserDatabase) Registered(tmpKey string) (user *User, sessionData *webauthn.SessionData, err error)
-```
-
-
-```go
-func (sm RAMUserDatabase) Registering(user *User, sessionData *webauthn.SessionData) (tmpKey string, exists bool, err error)
-```
-
-
-```go
-func (um RAMUserDatabase) Store(user *User) error
+func (um RAMUserDatabase) Store(_ context.Context, user *User) error
 ```
 
 
@@ -306,17 +366,120 @@ func (um RAMUserDatabase) Store(user *User) error
 ### Type SessionManager
 ```go
 type SessionManager interface {
-	// Used when creating a new passkey.
-	Registering(user *User, sessionData *webauthn.SessionData) (tmpKey string, exists bool, err error)
-	Registered(tmpKey string) (user *User, sessionData *webauthn.SessionData, err error)
+	// Registering stores the state of a registration ceremony.
+	Registering(ctx context.Context, user *User, sessionData *webauthn.SessionData) (tmpKey string, err error)
+	// Registered returns and removes the state stored by Registering.
+	Registered(ctx context.Context, tmpKey string) (user *User, sessionData *webauthn.SessionData, err error)
 
-	// Used when authenticating a passkey.
-	Authenticating(sessionData *webauthn.SessionData) (tmpKey string, err error)
-	Authenticated(tmpKey string) (sessionData *webauthn.SessionData, err error)
+	// Authenticating stores the state of an authentication ceremony.
+	Authenticating(ctx context.Context, sessionData *webauthn.SessionData) (tmpKey string, err error)
+	// Authenticated returns and removes the state stored by Authenticating.
+	Authenticated(ctx context.Context, tmpKey string) (sessionData *webauthn.SessionData, err error)
 }
 ```
-SessionManager is the interface used by passkeys.Server to manage state
-between 'begin' and 'finish' registration and authentication requests.
+SessionManager is the interface used by passkeys.Handler to keep the
+state of a WebAuthn ceremony between its 'begin' and 'finish' requests.
+The 'begin' methods return a key that the Handler sends to the client in a
+cookie; the 'finish' methods return the state stored under that key and must
+remove it, so that each ceremony can be finished at most once.
+
+
+### Type SessionStore
+```go
+type SessionStore struct {
+	// contains filtered or unexported fields
+}
+```
+SessionStore is a SessionManager that keeps ceremony state in an
+objstore.Store, with an expiry time. With a store shared between servers,
+such as a database table, a ceremony begun on one server can be finished on
+another.
+
+The key sent to the client is 32 random bytes. It is not stored:
+objects are stored under its SHA-256 digest, so that someone able to read
+the store cannot use what they read to finish another user's ceremony.
+Registration and authentication state are kept under different prefixes,
+so that a key issued for one cannot be used for the other.
+
+Expired state is never returned, but is removed only when it is next read or
+by Sweep.
+
+### Functions
+
+```go
+func NewMemorySessionStore(opts ...SessionStoreOption) *SessionStore
+```
+NewMemorySessionStore returns a SessionStore that keeps state in memory,
+which serves a single server.
+
+
+```go
+func NewSessionStore(store objstore.Store, opts ...SessionStoreOption) *SessionStore
+```
+NewSessionStore returns a SessionStore that keeps state in store, using the
+local clock for expiry.
+
+
+
+### Methods
+
+```go
+func (s *SessionStore) Authenticated(ctx context.Context, tmpKey string) (*webauthn.SessionData, error)
+```
+Authenticated implements SessionManager.
+
+
+```go
+func (s *SessionStore) Authenticating(ctx context.Context, sessionData *webauthn.SessionData) (string, error)
+```
+Authenticating implements SessionManager.
+
+
+```go
+func (s *SessionStore) Registered(ctx context.Context, tmpKey string) (*User, *webauthn.SessionData, error)
+```
+Registered implements SessionManager.
+
+
+```go
+func (s *SessionStore) Registering(ctx context.Context, user *User, sessionData *webauthn.SessionData) (string, error)
+```
+Registering implements SessionManager.
+
+
+```go
+func (s *SessionStore) Sweep(ctx context.Context) (int, error)
+```
+Sweep removes expired state, returning the number of objects removed.
+It requires that the store implement objstore.Lister, and is intended to be
+called periodically by one server.
+
+
+
+
+### Type SessionStoreOption
+```go
+type SessionStoreOption func(*SessionStore)
+```
+SessionStoreOption represents an option to NewSessionStore.
+
+### Functions
+
+```go
+func WithSessionPrefix(prefix string) SessionStoreOption
+```
+WithSessionPrefix sets the prefix of the keys used in the store, see
+DefaultSessionPrefix. It must be a valid objstore key.
+
+
+```go
+func WithSessionTTL(ttl time.Duration) SessionStoreOption
+```
+WithSessionTTL sets how long a ceremony's state is kept, see
+DefaultSessionTTL. It should be no shorter than the timeouts configured for
+webauthn.WebAuthn, which bound how long a user has to finish.
+
+
 
 
 ### Type User
@@ -326,14 +489,20 @@ type User struct {
 }
 ```
 User represents a user that registers to use a passkey and implements
-webauthn.User
+webauthn.User. See UserData for storing and restoring one.
 
 ### Functions
 
 ```go
-func NewUser(email, displayName string) (*User, error)
+func NewUser(id UserID, email, displayName string) (*User, error)
 ```
-NewUser creates a new user with the given email and display name.
+NewUser returns a user with no credentials.
+
+
+```go
+func NewUserFromData(d UserData) (*User, error)
+```
+NewUserFromData returns the User that d describes.
 
 
 
@@ -342,95 +511,181 @@ NewUser creates a new user with the given email and display name.
 ```go
 func (u *User) AddCredential(cred webauthn.Credential)
 ```
-Implements webauthn.User.
+AddCredential adds cred to the user's credentials.
+
+
+```go
+func (u *User) Data() UserData
+```
+Data returns the persistent form of the user. The credentials are copied,
+so later changes to the user do not affect it.
+
+
+```go
+func (u *User) DisplayName() string
+```
+DisplayName returns the user's display name.
+
+
+```go
+func (u *User) Email() string
+```
+Email returns the user's email address, as supplied by the user.
 
 
 ```go
 func (u *User) ID() UserID
 ```
-ID returns the unique identifier for the user.
+ID returns the user's ID.
 
 
 ```go
-func (u User) ParseUID(uid string) (UserID, error)
+func (u *User) MarshalJSON() ([]byte, error)
 ```
-ParseUID parses a string representation of a UserID and returns the UserID.
-It returns an error if the string cannot be parsed. It is required to parse
-a UserID into the implementation of UserID used by the User struct.
+MarshalJSON implements json.Marshaler, using UserData.
+
+
+```go
+func (u *User) UnmarshalJSON(b []byte) error
+```
+UnmarshalJSON implements json.Unmarshaler, using UserData.
 
 
 ```go
 func (u *User) UpdateCredential(cred webauthn.Credential) bool
 ```
-UpdateCredential updates an existing credential for the user.
+UpdateCredential replaces the user's credential with the same ID as cred,
+reporting whether there was one.
 
 
 ```go
 func (u *User) WebAuthnCredentials() []webauthn.Credential
 ```
-Implements webauthn.User.
+WebAuthnCredentials implements webauthn.User.
 
 
 ```go
 func (u *User) WebAuthnDisplayName() string
 ```
-Implements webauthn.User.
+WebAuthnDisplayName implements webauthn.User.
 
 
 ```go
 func (u *User) WebAuthnID() []byte
 ```
-Implements webauthn.User.
+WebAuthnID implements webauthn.User.
 
 
 ```go
 func (u *User) WebAuthnName() string
 ```
-Implements webauthn.User.
+WebAuthnName implements webauthn.User.
 
 
+
+
+### Type UserData
+```go
+type UserData struct {
+	ID          UserID                `json:"id"`
+	Email       string                `json:"email"`
+	DisplayName string                `json:"display_name"`
+	Credentials []webauthn.Credential `json:"credentials,omitempty"`
+}
+```
+UserData is the persistent form of a User, for a UserDatabase to store and
+to restore the User from with NewUserFromData. It marshals to and from JSON,
+as does User itself.
 
 
 ### Type UserDatabase
 ```go
 type UserDatabase interface {
+	// Store persists the user, replacing any user with the same ID.
+	Store(ctx context.Context, user *User) error
 
-	// Store persists the user in the database, using the user.ID().String() as the key.
-	Store(user *User) error
-
-	// Lookup retrieves a user using the UUID it was original created with.
-	Lookup(uid UserID) (*User, error)
+	// Lookup returns the user with the given ID, or an error wrapping
+	// ErrUserNotFound if there is none.
+	Lookup(ctx context.Context, uid UserID) (*User, error)
 }
 ```
 UserDatabase is an interface for a user database that supports registering
-and authenticating passkeys.
+and authenticating passkeys. A User is stored and restored using UserData,
+see User.Data and NewUserFromData.
 
 
 ### Type UserID
 ```go
-type UserID interface {
-	String() string               // Returns a string representation of the user ID that can be used usable as a key in a map. String should return the same value as MarshalText and hence UnmarshalText(String()) == UnmarshalText(MarshalText()).
-	UnmarshalBinary([]byte) error // Converts a byte slice to a UserID.
-	MarshalText() ([]byte, error) // Converts the UserID to base64.RawURLEncoding representation.
-	UnmarshalText([]byte) error   // Converts a base64.RawURLEncoding text representation to a UserID.
+type UserID struct {
+	// contains filtered or unexported fields
 }
 ```
-UserID is used to uniquely identify users in the passkey system. It must
-be a cryptographically secure randomly generated value, (eg. 64 bytes read
-crypto.rand.Reader).
+UserID identifies a user to WebAuthn: it is the user handle that an
+authenticator stores with a passkey and returns when the passkey is used,
+and so is how a user is found when they log in.
+
+It is 1 to MaxUserIDLength bytes chosen by the application, eg. the
+primary key of the user's record, or random bytes from NewRandomUserID.
+WebAuthn requires that it contain no personally identifying information,
+such as an email address, since it is not protected by the authenticator.
+
+The zero value is not a valid UserID, see IsZero. A UserID is comparable and
+so may be used as a map key.
 
 ### Functions
 
 ```go
-func UserIDFromBytes(b []byte) (UserID, error)
+func NewRandomUserID() (UserID, error)
 ```
-UserIDFromBytes creates a UserID from a byte slice.
+NewRandomUserID returns a UserID of MaxUserIDLength random bytes.
 
 
 ```go
-func UserIDFromString(s string) (UserID, error)
+func NewUserID(b []byte) (UserID, error)
 ```
-UserIDFromString creates a UserID from a base64.RawURLEncoding string.
+NewUserID returns the UserID made up of b, which must be 1 to
+MaxUserIDLength bytes long.
+
+
+```go
+func ParseUserID(s string) (UserID, error)
+```
+ParseUserID parses the form returned by String.
+
+
+
+### Methods
+
+```go
+func (u UserID) Bytes() []byte
+```
+Bytes returns a copy of the bytes that make up the UserID.
+
+
+```go
+func (u UserID) IsZero() bool
+```
+IsZero reports whether u is the zero value, which is not a valid UserID.
+
+
+```go
+func (u UserID) MarshalText() ([]byte, error)
+```
+MarshalText implements encoding.TextMarshaler, using the form String
+returns.
+
+
+```go
+func (u UserID) String() string
+```
+String returns the UserID in base64.RawURLEncoding, the form ParseUserID
+accepts.
+
+
+```go
+func (u *UserID) UnmarshalText(text []byte) error
+```
+UnmarshalText implements encoding.TextUnmarshaler.
 
 
 
