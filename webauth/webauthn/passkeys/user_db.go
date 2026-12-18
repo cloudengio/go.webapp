@@ -5,55 +5,62 @@
 package passkeys
 
 import (
-	"fmt"
+	"context"
+	"errors"
 	"sync"
 )
 
+// ErrUserNotFound is returned, possibly wrapped, by UserDatabase.Lookup for
+// a user that does not exist. The Handler treats it as a failure to
+// authenticate rather than as an internal error.
+var ErrUserNotFound = errors.New("passkeys: user not found")
+
 // UserDatabase is an interface for a user database that supports registering
-// and authenticating passkeys.
+// and authenticating passkeys. A User is stored and restored using UserData,
+// see User.Data and NewUserFromData.
 type UserDatabase interface {
+	// Store persists the user, replacing any user with the same ID.
+	Store(ctx context.Context, user *User) error
 
-	// Store persists the user in the database, using the user.ID().String() as the key.
-	Store(user *User) error
-
-	// Lookup retrieves a user using the UUID it was original created with.
-	Lookup(uid UserID) (*User, error)
+	// Lookup returns the user with the given ID, or an error wrapping
+	// ErrUserNotFound if there is none.
+	Lookup(ctx context.Context, uid UserID) (*User, error)
 }
 
+// RAMUserDatabase is an in-memory UserDatabase and SessionManager, for tests
+// and examples.
 type RAMUserDatabase struct {
-	*sessionManager
+	*SessionStore
 	*userDatabase
 }
 
+// NewRAMUserDatabase returns an empty RAMUserDatabase, whose sessions are
+// kept by NewMemorySessionStore.
 func NewRAMUserDatabase() *RAMUserDatabase {
 	return &RAMUserDatabase{
-		sessionManager: &sessionManager{
-			sessions: make(map[string]sessionState),
-		},
-		userDatabase: &userDatabase{
-			users: make(map[string]User),
-		},
+		SessionStore: NewMemorySessionStore(),
+		userDatabase: &userDatabase{users: map[UserID]UserData{}},
 	}
 }
 
 type userDatabase struct {
 	mu    sync.Mutex
-	users map[string]User // Maps user IDs to user data.
+	users map[UserID]UserData
 }
 
-func (um *userDatabase) Store(user *User) error {
+func (um *userDatabase) Store(_ context.Context, user *User) error {
 	um.mu.Lock()
 	defer um.mu.Unlock()
-	um.users[user.ID().String()] = *user
+	um.users[user.ID()] = user.Data()
 	return nil
 }
 
-func (um *userDatabase) Lookup(userID UserID) (*User, error) {
+func (um *userDatabase) Lookup(_ context.Context, uid UserID) (*User, error) {
 	um.mu.Lock()
 	defer um.mu.Unlock()
-	user, exists := um.users[userID.String()]
+	d, exists := um.users[uid]
 	if !exists {
-		return nil, fmt.Errorf("user not found")
+		return nil, ErrUserNotFound
 	}
-	return &user, nil
+	return NewUserFromData(d)
 }

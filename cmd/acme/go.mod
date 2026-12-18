@@ -4,22 +4,22 @@ go 1.27.0
 
 require (
 	cloudeng.io/aws v0.0.0-20261113223917-0169958b35e4
-	cloudeng.io/cmdutil v0.0.0-20261210230930-795a3232599c
+	cloudeng.io/cmdutil v0.0.0-20261218000659-17f9cc62a434
 	cloudeng.io/errors v0.0.14-0.20261211200254-402a023bdfa8
-	cloudeng.io/file v0.0.0-20261210230930-795a3232599c
-	cloudeng.io/logging v0.0.0-20261207162947-d9f98b2bf7c9
-	cloudeng.io/net v0.0.0-20261210230930-795a3232599c
+	cloudeng.io/file v0.0.0-20261218000659-17f9cc62a434
+	cloudeng.io/logging v0.0.0-20261218000659-17f9cc62a434
+	cloudeng.io/net v0.0.0-20261218000659-17f9cc62a434
 	cloudeng.io/webapp v0.0.0-20251211202122-3206a59d8279
 	golang.org/x/crypto v0.61.0
 )
 
 require (
-	cloudeng.io/algo v0.0.0-20261211214813-2996018581fd // indirect
-	cloudeng.io/os v0.0.0-20261209042949-c0f7249fdd54 // indirect
-	cloudeng.io/sync v0.0.13-0.20261210230930-795a3232599c // indirect
-	cloudeng.io/sys v0.0.0-20261211214813-2996018581fd // indirect
+	cloudeng.io/algo v0.0.0-20261218000659-17f9cc62a434 // indirect
+	cloudeng.io/os v0.0.0-20261218000659-17f9cc62a434 // indirect
+	cloudeng.io/sync v0.0.14-0.20261211200254-402a023bdfa8 // indirect
+	cloudeng.io/sys v0.0.0-20261218000659-17f9cc62a434 // indirect
 	cloudeng.io/text v0.0.16-0.20261211200254-402a023bdfa8 // indirect
-	cloudeng.io/types v0.0.0-20261211214813-2996018581fd // indirect
+	cloudeng.io/types v0.0.0-20261218000659-17f9cc62a434 // indirect
 	github.com/aws/aws-sdk-go-v2 v1.48.0 // indirect
 	github.com/aws/aws-sdk-go-v2/config v1.33.21 // indirect
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.3 // indirect

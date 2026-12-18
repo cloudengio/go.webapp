@@ -6,7 +6,9 @@ package passkeys_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
 	"cloudeng.io/webapp/webauth/webauthn/passkeys"
@@ -14,123 +16,140 @@ import (
 )
 
 func TestNewUser(t *testing.T) {
-	email := "test@example.com"
-	displayName := "Test User"
-
-	user, err := passkeys.NewUser(email, displayName)
-	if err != nil {
-		t.Fatalf("NewUser() error = %v, want nil", err)
-	}
-	if user == nil {
-		t.Fatal("NewUser() returned a nil user")
-	}
-
-	if user.WebAuthnName() != email {
-		t.Errorf("WebAuthnName() = %q, want %q", user.WebAuthnName(), email)
-	}
-	if user.WebAuthnDisplayName() != displayName {
-		t.Errorf("WebAuthnDisplayName() = %q, want %q", user.WebAuthnDisplayName(), displayName)
-	}
-
-	id := user.ID()
-	if id == nil {
-		t.Fatal("ID() returned a nil UserID")
-	}
-
-	webAuthnID := user.WebAuthnID()
-	if len(webAuthnID) != 64 {
-		t.Errorf("len(WebAuthnID()) = %d, want 64", len(webAuthnID))
-	}
-	if bytes.Equal(webAuthnID, make([]byte, 64)) {
-		t.Error("WebAuthnID() is all zeros, expected random bytes")
-	}
-
-	if creds := user.WebAuthnCredentials(); len(creds) != 0 {
-		t.Errorf("WebAuthnCredentials() on new user should be empty, got %d credentials", len(creds))
-	}
-}
-
-func TestUserID_Serialization(t *testing.T) {
-	user, err := passkeys.NewUser("test@example.com", "Test User")
+	id, err := passkeys.NewUserID([]byte("0123456789abcdef"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	originalID := user.ID()
+	user, err := passkeys.NewUser(id, "test@example.com", "Test User")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if user.ID() != id || !bytes.Equal(user.WebAuthnID(), []byte("0123456789abcdef")) {
+		t.Errorf("ID: got %v, want %v", user.ID(), id)
+	}
+	if user.Email() != "test@example.com" || user.WebAuthnName() != "test@example.com" {
+		t.Errorf("email: got %q, %q", user.Email(), user.WebAuthnName())
+	}
+	if user.DisplayName() != "Test User" || user.WebAuthnDisplayName() != "Test User" {
+		t.Errorf("display name: got %q, %q", user.DisplayName(), user.WebAuthnDisplayName())
+	}
+	if len(user.WebAuthnCredentials()) != 0 {
+		t.Errorf("a new user has credentials")
+	}
+	if _, err := passkeys.NewUser(passkeys.UserID{}, "a@b", "c"); err == nil {
+		t.Error("NewUser accepted a zero UserID")
+	}
+}
 
-	t.Run("Text Marshaling", func(t *testing.T) {
-		text, err := originalID.MarshalText()
-		if err != nil {
-			t.Fatalf("MarshalText() error = %v", err)
+// A UserID is whatever 1 to 64 bytes the application chooses, such as a 16
+// byte primary key, and survives each of its encodings unchanged.
+func TestUserID(t *testing.T) {
+	random, err := passkeys.NewRandomUserID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(random.Bytes()); got != passkeys.MaxUserIDLength {
+		t.Errorf("random ID is %d bytes, want %d", got, passkeys.MaxUserIDLength)
+	}
+	other, _ := passkeys.NewRandomUserID()
+	if random == other {
+		t.Error("two random IDs are equal")
+	}
+	for _, n := range []int{1, 16, passkeys.MaxUserIDLength} {
+		testUserIDRoundTrip(t, bytes.Repeat([]byte{0xfe}, n))
+	}
+	for _, b := range [][]byte{nil, {}, bytes.Repeat([]byte{1}, passkeys.MaxUserIDLength+1)} {
+		if _, err := passkeys.NewUserID(b); err == nil {
+			t.Errorf("NewUserID accepted %d bytes", len(b))
 		}
-		if len(text) == 0 {
-			t.Fatal("MarshalText() returned empty byte slice")
+	}
+	for _, s := range []string{"", "not-valid-base64-!", strings.Repeat("A", 100)} {
+		if _, err := passkeys.ParseUserID(s); err == nil {
+			t.Errorf("ParseUserID(%q) succeeded", s)
 		}
+	}
+	if !(passkeys.UserID{}).IsZero() {
+		t.Error("the zero UserID is not IsZero")
+	}
+	if _, err := (passkeys.UserID{}).MarshalText(); err == nil {
+		t.Error("MarshalText of the zero UserID succeeded")
+	}
+}
 
-		// Use UserIDFromString which uses UnmarshalText internally.
-		parsedID, err := passkeys.UserIDFromString(string(text))
-		if err != nil {
-			t.Fatalf("UserIDFromString() error = %v", err)
-		}
+// testUserIDRoundTrip checks that the UserID made from b survives each of
+// its encodings unchanged.
+func testUserIDRoundTrip(t *testing.T, b []byte) {
+	t.Helper()
+	id, err := passkeys.NewUserID(b)
+	if err != nil {
+		t.Fatalf("NewUserID(%d bytes): %v", len(b), err)
+	}
+	if id.IsZero() || !bytes.Equal(id.Bytes(), b) {
+		t.Errorf("NewUserID(%d bytes): got %v", len(b), id.Bytes())
+	}
+	// Bytes returns a copy.
+	id.Bytes()[0] = 0
+	if !bytes.Equal(id.Bytes(), b) {
+		t.Error("modifying the result of Bytes changed the ID")
+	}
+	parsed, err := passkeys.ParseUserID(id.String())
+	if err != nil || parsed != id {
+		t.Errorf("ParseUserID(String()): got %v, %v, want %v", parsed, err, id)
+	}
+	text, err := id.MarshalText()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fromText passkeys.UserID
+	if err := fromText.UnmarshalText(text); err != nil || fromText != id {
+		t.Errorf("UnmarshalText(MarshalText()): got %v, %v, want %v", fromText, err, id)
+	}
+}
 
-		if !reflect.DeepEqual(originalID, parsedID) {
-			t.Errorf("text marshaling round-trip failed: got %v, want %v", parsedID, originalID)
-		}
-	})
+// A user stored as UserData, or as JSON, is restored exactly, and the stored
+// form is a copy that later changes to the user do not affect.
+func TestUserData(t *testing.T) {
+	user := newUser(t)
+	user.AddCredential(webauthn.Credential{ID: []byte("cred-1"), PublicKey: []byte("pk-1"), AttestationType: "none"})
 
-	t.Run("Binary Marshaling", func(t *testing.T) {
-		// Get binary representation from the user object.
-		binaryData := user.WebAuthnID()
+	d := user.Data()
+	restored, err := passkeys.NewUserFromData(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(restored, user) {
+		t.Errorf("NewUserFromData(Data()): got %+v, want %+v", restored, user)
+	}
+	user.AddCredential(webauthn.Credential{ID: []byte("cred-2")})
+	user.UpdateCredential(webauthn.Credential{ID: []byte("cred-1"), PublicKey: []byte("changed")})
+	if len(d.Credentials) != 1 || string(d.Credentials[0].PublicKey) != "pk-1" {
+		t.Errorf("changing the user changed its Data: %+v", d.Credentials)
+	}
 
-		// Use UserIDFromBytes which uses UnmarshalBinary internally.
-		parsedID, err := passkeys.UserIDFromBytes(binaryData)
-		if err != nil {
-			t.Fatalf("UserIDFromBytes() error = %v", err)
-		}
-
-		if !reflect.DeepEqual(originalID, parsedID) {
-			t.Errorf("binary marshaling round-trip failed: got %v, want %v", parsedID, originalID)
-		}
-	})
-
-	t.Run("String Conversion", func(t *testing.T) {
-		idStr := originalID.String()
-		if len(idStr) == 0 {
-			t.Fatal("String() returned empty string")
-		}
-
-		parsedID, err := passkeys.UserIDFromString(idStr)
-		if err != nil {
-			t.Fatalf("UserIDFromString() error = %v", err)
-		}
-
-		if !reflect.DeepEqual(originalID, parsedID) {
-			t.Errorf("string conversion round-trip failed: got %v, want %v", parsedID, originalID)
-		}
-	})
-
-	t.Run("Error Cases", func(t *testing.T) {
-		_, err := passkeys.UserIDFromString("not-valid-base64-!")
-		if err == nil {
-			t.Error("expected error for invalid base64 string, got nil")
-		}
-
-		_, err = passkeys.UserIDFromString("short")
-		if err == nil {
-			t.Error("expected error for short string, got nil")
-		}
-
-		_, err = passkeys.UserIDFromBytes([]byte{1, 2, 3})
-		if err == nil {
-			t.Error("expected error for short byte slice, got nil")
-		}
-	})
+	buf, err := json.Marshal(user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fromJSON passkeys.User
+	if err := json.Unmarshal(buf, &fromJSON); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(&fromJSON, user) {
+		t.Errorf("JSON round trip: got %+v, want %+v", &fromJSON, user)
+	}
+	if strings.Contains(string(buf), `"id":""`) || !strings.Contains(string(buf), user.ID().String()) {
+		t.Errorf("JSON does not hold the ID in text form: %s", buf)
+	}
+	if _, err := passkeys.NewUserFromData(passkeys.UserData{Email: "a@b"}); err == nil {
+		t.Error("NewUserFromData accepted data without an ID")
+	}
+	if err := json.Unmarshal([]byte(`{"email":"a@b"}`), &fromJSON); err == nil {
+		t.Error("unmarshaling a user without an ID succeeded")
+	}
 }
 
 func TestUser_CredentialManagement(t *testing.T) {
-	user, err := passkeys.NewUser("test@example.com", "Test User")
-	if err != nil {
-		t.Fatal(err)
-	}
+	user := newUser(t)
 
 	cred1 := webauthn.Credential{
 		ID:        []byte("credential-id-1"),
@@ -180,28 +199,5 @@ func TestUser_CredentialManagement(t *testing.T) {
 	wasUpdated = user.UpdateCredential(nonExistentCred)
 	if wasUpdated {
 		t.Error("UpdateCredential() returned true for non-existent credential, want false")
-	}
-}
-
-func TestUser_ParseUID(t *testing.T) {
-	user, err := passkeys.NewUser("test@example.com", "Test User")
-	if err != nil {
-		t.Fatal(err)
-	}
-	originalID := user.ID()
-	idStr := originalID.String()
-
-	parsedID, err := user.ParseUID(idStr)
-	if err != nil {
-		t.Fatalf("ParseUID() error = %v", err)
-	}
-
-	if !reflect.DeepEqual(originalID, parsedID) {
-		t.Errorf("ParseUID() round-trip failed: got %v, want %v", parsedID, originalID)
-	}
-
-	_, err = user.ParseUID("invalid-string")
-	if err == nil {
-		t.Error("expected error when parsing invalid UID string, got nil")
 	}
 }

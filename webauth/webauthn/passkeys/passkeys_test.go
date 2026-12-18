@@ -29,8 +29,11 @@ var (
 	_ passkeys.LoginManager = (passkeys.LoginManager)(nil)
 )
 
-// mockWebAuthn is a simplified mock of webauthn.WebAuthn.
-type mockWebAuthn struct{}
+// mockWebAuthn is a simplified mock of webauthn.WebAuthn. FinishPasskeyLogin
+// reports userHandle as the user handle the authenticator returned.
+type mockWebAuthn struct {
+	userHandle []byte
+}
 
 func (m *mockWebAuthn) BeginMediatedRegistration(user webauthn.User, _ protocol.CredentialMediationRequirement, _ ...webauthn.RegistrationOption) (*protocol.CredentialCreation, *webauthn.SessionData, error) {
 	cred := &protocol.CredentialCreation{
@@ -70,8 +73,8 @@ func (m *mockWebAuthn) BeginDiscoverableMediatedLogin(_ protocol.CredentialMedia
 	}, nil
 }
 
-func (m *mockWebAuthn) FinishPasskeyLogin(handler webauthn.DiscoverableUserHandler, session webauthn.SessionData, _ *http.Request) (webauthn.User, *webauthn.Credential, error) {
-	user, err := handler(nil, session.UserID)
+func (m *mockWebAuthn) FinishPasskeyLogin(handler webauthn.DiscoverableUserHandler, _ webauthn.SessionData, _ *http.Request) (webauthn.User, *webauthn.Credential, error) {
+	user, err := handler(nil, m.userHandle)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -90,6 +93,19 @@ type mockLoginManager struct {
 	authenticatedUserID passkeys.UserID
 }
 
+func newUser(t *testing.T) *passkeys.User {
+	t.Helper()
+	id, err := passkeys.NewRandomUserID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := passkeys.NewUser(id, "test@example.com", "Test User")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return user
+}
+
 func (m *mockLoginManager) UserAuthenticated(_ *http.Request, _ http.ResponseWriter, userID passkeys.UserID) error {
 	m.authenticatedUserID = userID
 	return nil
@@ -100,20 +116,21 @@ func (m *mockLoginManager) AuthenticateUser(_ *http.Request) (passkeys.UserID, e
 }
 
 func TestRAMUserDatabase(t *testing.T) {
+	ctx := t.Context()
 	db := passkeys.NewRAMUserDatabase()
+	user := newUser(t)
 
-	user, err := passkeys.NewUser("test@example.com", "Test User")
-	if err != nil {
-		t.Fatalf("NewUser failed: %v", err)
+	if _, err := db.Lookup(ctx, user.ID()); !errors.Is(err, passkeys.ErrUserNotFound) {
+		t.Fatalf("Lookup of a missing user: got %v, want ErrUserNotFound", err)
 	}
 
 	// Test Store
-	if err := db.Store(user); err != nil {
+	if err := db.Store(ctx, user); err != nil {
 		t.Fatalf("Store failed: %v", err)
 	}
 
 	// Test Lookup
-	retrievedUser, err := db.Lookup(user.ID())
+	retrievedUser, err := db.Lookup(ctx, user.ID())
 	if err != nil {
 		t.Fatalf("Lookup failed: %v", err)
 	}
@@ -127,18 +144,15 @@ func TestRAMUserDatabase(t *testing.T) {
 		UserID:    user.WebAuthnID(),
 	}
 
-	tmpKey, exists, err := db.Registering(user, sessionData)
+	tmpKey, err := db.Registering(ctx, user, sessionData)
 	if err != nil {
 		t.Fatalf("Registering failed: %v", err)
-	}
-	if exists {
-		t.Error("user should not exist in session store yet")
 	}
 	if tmpKey == "" {
 		t.Error("expected non-empty temporary key")
 	}
 
-	retrievedUser, retrievedSession, err := db.Registered(tmpKey)
+	retrievedUser, retrievedSession, err := db.Registered(ctx, tmpKey)
 	if err != nil {
 		t.Fatalf("Registered failed: %v", err)
 	}
@@ -203,15 +217,15 @@ func TestHandler_FinishRegistration(t *testing.T) {
 	mw := &mockLoginManager{}
 	handler := passkeys.NewHandler(mockWA, db, db, mw)
 
-	user, err := passkeys.NewUser("test@example.com", "Test User")
-	if err != nil {
-		t.Fatal(err)
-	}
+	user := newUser(t)
 	sessionData := &webauthn.SessionData{
 		Challenge: "test-challenge",
 		UserID:    user.WebAuthnID(),
 	}
-	tmpKey, _, _ := db.Registering(user, sessionData)
+	tmpKey, err := db.Registering(t.Context(), user, sessionData)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	req := httptest.NewRequest("POST", "/register/finish", nil)
 	req.AddCookie(&http.Cookie{
@@ -229,7 +243,7 @@ func TestHandler_FinishRegistration(t *testing.T) {
 		t.Errorf("expected status %d, got %d", http.StatusOK, rec.Code)
 	}
 
-	storedUser, err := db.Lookup(user.ID())
+	storedUser, err := db.Lookup(t.Context(), user.ID())
 	if err != nil {
 		t.Fatalf("user not stored: %v", err)
 	}
@@ -291,10 +305,7 @@ func TestJWTCookieLoginManager_CookieSizeLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	user, err := passkeys.NewUser("test@example.com", "Test User")
-	if err != nil {
-		t.Fatal(err)
-	}
+	user := newUser(t)
 	req := httptest.NewRequest(http.MethodPost, "/login/finish", nil)
 	rec := httptest.NewRecorder()
 	if err := lm.UserAuthenticated(req, rec, user.ID()); !errors.Is(err, cookies.ErrCookieTooLarge) {
