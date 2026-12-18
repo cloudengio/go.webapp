@@ -1270,6 +1270,23 @@ their request instead.
 
 
 ```go
+func (s *TokenStore) HasRefreshToken(ctx context.Context, user, provider string) (bool, error)
+```
+HasRefreshToken reports whether a refresh token is stored for user and
+provider without returning it, so that callers which only need to check for
+its presence do not retain a copy of the token.
+
+
+```go
+func (s *TokenStore) HasValidAccessToken(ctx context.Context, user, provider string) (bool, error)
+```
+HasValidAccessToken reports whether an access token that has not expired,
+see CachedAccessToken.Valid, is cached for user and provider, without
+returning it. Use LoadAccessToken to distinguish an expired token from a
+missing one.
+
+
+```go
 func (s *TokenStore) InvalidateAccessToken(ctx context.Context, user, provider, rejected string) error
 ```
 InvalidateAccessToken removes the cached access token for user and provider

@@ -500,3 +500,99 @@ func (m *mockIDP) refreshCalls() int {
 	defer m.mu.Unlock()
 	return m.refreshCount
 }
+
+// checkHasTokens checks what HasRefreshToken and HasValidAccessToken report.
+func checkHasTokens(t *testing.T, ts *oauth2.TokenStore, when string, wantRef, wantAcc bool) {
+	t.Helper()
+	ctx := t.Context()
+	if got, err := ts.HasRefreshToken(ctx, "alice", "p"); err != nil || got != wantRef {
+		t.Errorf("HasRefreshToken %s = (%v, %v), want (%v, nil)", when, got, err, wantRef)
+	}
+	if got, err := ts.HasValidAccessToken(ctx, "alice", "p"); err != nil || got != wantAcc {
+		t.Errorf("HasValidAccessToken %s = (%v, %v), want (%v, nil)", when, got, err, wantAcc)
+	}
+}
+
+func TestTokenStoreHasTokens(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	ts := &oauth2.TokenStore{
+		RefreshStore: objstore.NewMemory(),
+		AccessStore:  objstore.NewMemory(),
+		Now:          func() time.Time { return now },
+	}
+	checkHasTokens(t, ts, "before Save", false, false)
+
+	tok := &xoauth2.Token{
+		AccessToken:  "acc-1",
+		RefreshToken: "ref-1",
+		TokenType:    "Bearer",
+		Expiry:       now.Add(time.Hour),
+	}
+	if err := ts.Save(ctx, "alice", "p", tok); err != nil {
+		t.Fatal(err)
+	}
+	checkHasTokens(t, ts, "after Save", true, true)
+
+	// An expired access token is not valid, but is not removed, and the
+	// refresh token remains.
+	now = now.Add(2 * time.Hour)
+	checkHasTokens(t, ts, "after expiry", true, false)
+	if _, ok, _ := ts.LoadAccessToken(ctx, "alice", "p"); !ok {
+		t.Error("HasValidAccessToken removed the expired token")
+	}
+
+	// LoadRefreshToken must still return the token after the refactor.
+	ref, ok, err := ts.LoadRefreshToken(ctx, "alice", "p")
+	if err != nil || !ok || ref.RefreshToken != "ref-1" {
+		t.Fatalf("LoadRefreshToken = (%+v, %v, %v)", ref, ok, err)
+	}
+}
+
+func TestTokenStoreHasTokensErrors(t *testing.T) {
+	ctx := t.Context()
+	accStore := objstore.NewMemory()
+	ts := &oauth2.TokenStore{
+		RefreshStore: objstore.NewMemory(),
+		AccessStore:  accStore,
+	}
+	if _, err := accStore.Put(ctx, ts.AccessTokenKey("q", "alice"), []byte(`{"provider":"other","access_token":"abc"}`), objstore.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := ts.HasValidAccessToken(ctx, "alice", "q"); err == nil || ok {
+		t.Fatalf("HasValidAccessToken with provider mismatch = (%v, %v), want error", ok, err)
+	}
+
+	// Overwrite a saved refresh record with records that must be refused.
+	refStore := objstore.NewMemory()
+	ts = &oauth2.TokenStore{RefreshStore: refStore, AccessStore: objstore.NewMemory()}
+	if err := ts.Save(ctx, "alice", "q", &xoauth2.Token{RefreshToken: "ref"}); err != nil {
+		t.Fatal(err)
+	}
+	var keys []string
+	for k, err := range refStore.List(ctx, "") {
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, k)
+	}
+	if len(keys) != 1 {
+		t.Fatalf("expected one refresh record, got %v", keys)
+	}
+	for _, tc := range []struct{ name, data string }{
+		{"provider mismatch", `{"provider":"other","refresh_token":"YWJj"}`},
+		{"corrupt record", `{"refresh_token":"YWJj",`},
+	} {
+		if _, err := refStore.Put(ctx, keys[0], []byte(tc.data), objstore.PutOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := ts.HasRefreshToken(ctx, "alice", "q"); err == nil || ok {
+			t.Errorf("HasRefreshToken with %s = (%v, %v), want error", tc.name, ok, err)
+		}
+	}
+
+	noStore := &oauth2.TokenStore{}
+	if _, err := noStore.HasRefreshToken(ctx, "alice", "p"); err == nil {
+		t.Fatal("expected error when no refresh store is configured")
+	}
+}
