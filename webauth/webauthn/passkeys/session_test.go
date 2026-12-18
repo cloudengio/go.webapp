@@ -149,25 +149,29 @@ func TestSessionStoreHashesKeys(t *testing.T) {
 // Expired sessions are not returned, and Sweep removes them.
 func TestSessionStoreExpiry(t *testing.T) {
 	ctx := t.Context()
-	store := objstore.NewMemory()
-	s := passkeys.NewSessionStore(store, passkeys.WithSessionTTL(time.Millisecond))
-	key, err := s.Authenticating(ctx, &webauthn.SessionData{Challenge: "c"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Authenticating(ctx, &webauthn.SessionData{Challenge: "d"}); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(10 * time.Millisecond)
-	if _, err := s.Authenticated(ctx, key); !errors.Is(err, passkeys.ErrSessionNotFound) {
-		t.Errorf("Authenticated after expiry: got %v, want ErrSessionNotFound", err)
-	}
-	n, err := s.Sweep(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n != 1 || store.Len() != 0 {
-		t.Errorf("Sweep removed %d, leaving %d objects", n, store.Len())
+	for _, prefix := range []string{passkeys.DefaultSessionPrefix, "", "/app/pk/"} {
+		store := objstore.NewMemory()
+		s := passkeys.NewSessionStore(store,
+			passkeys.WithSessionPrefix(prefix),
+			passkeys.WithSessionTTL(time.Millisecond))
+		key, err := s.Authenticating(ctx, &webauthn.SessionData{Challenge: "c"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Authenticating(ctx, &webauthn.SessionData{Challenge: "d"}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
+		if _, err := s.Authenticated(ctx, key); !errors.Is(err, passkeys.ErrSessionNotFound) {
+			t.Errorf("prefix %q Authenticated after expiry: got %v, want ErrSessionNotFound", prefix, err)
+		}
+		n, err := s.Sweep(ctx)
+		if err != nil {
+			t.Fatalf("prefix %q Sweep: %v", prefix, err)
+		}
+		if n != 1 || store.Len() != 0 {
+			t.Errorf("prefix %q Sweep removed %d, leaving %d objects", prefix, n, store.Len())
+		}
 	}
 }
 
@@ -420,5 +424,23 @@ func TestHandlerVerifyAuthentication(t *testing.T) {
 	}
 	if got := verify(); got != http.StatusOK {
 		t.Errorf("known user: got %d, want %d", got, http.StatusOK)
+	}
+}
+
+type failingLookupDB struct{}
+
+func (failingLookupDB) Store(context.Context, *passkeys.User) error { return nil }
+func (failingLookupDB) Lookup(context.Context, passkeys.UserID) (*passkeys.User, error) {
+	return nil, errStoreDown
+}
+
+// A backend lookup error during FinishAuthentication is reported as 500 rather
+// than 401 Unauthorized.
+func TestHandlerAuthenticationLookupError(t *testing.T) {
+	db := passkeys.NewRAMUserDatabase()
+	id, _ := passkeys.NewUserID([]byte("short-id"))
+	h := passkeys.NewHandler(&mockWebAuthn{userHandle: id.Bytes()}, db, failingLookupDB{}, &mockLoginManager{})
+	if rec := authenticate(t, h); rec.Code != http.StatusInternalServerError {
+		t.Errorf("backend lookup error: got %d, want %d", rec.Code, http.StatusInternalServerError)
 	}
 }

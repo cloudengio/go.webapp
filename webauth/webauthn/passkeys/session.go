@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"strings"
 	"time"
 
 	"cloudeng.io/file/objstore"
@@ -85,9 +86,10 @@ func WithSessionTTL(ttl time.Duration) SessionStoreOption {
 }
 
 // WithSessionPrefix sets the prefix of the keys used in the store, see
-// DefaultSessionPrefix. It must be a valid objstore key.
+// DefaultSessionPrefix. Leading and trailing slashes are trimmed, and an
+// empty prefix places objects at the root of the store.
 func WithSessionPrefix(prefix string) SessionStoreOption {
-	return func(s *SessionStore) { s.prefix = prefix }
+	return func(s *SessionStore) { s.prefix = strings.Trim(prefix, "/") }
 }
 
 // NewSessionStore returns a SessionStore that keeps state in store, using the
@@ -111,6 +113,9 @@ func NewMemorySessionStore(opts ...SessionStoreOption) *SessionStore {
 // requires that the store implement objstore.Lister, and is intended to be
 // called periodically by one server.
 func (s *SessionStore) Sweep(ctx context.Context) (int, error) {
+	if s.prefix == "" {
+		return s.e.Sweep(ctx, "")
+	}
 	return s.e.Sweep(ctx, s.prefix+"/")
 }
 

@@ -469,7 +469,8 @@ SessionStoreOption represents an option to NewSessionStore.
 func WithSessionPrefix(prefix string) SessionStoreOption
 ```
 WithSessionPrefix sets the prefix of the keys used in the store, see
-DefaultSessionPrefix. It must be a valid objstore key.
+DefaultSessionPrefix. Leading and trailing slashes are trimmed, and an empty
+prefix places objects at the root of the store.
 
 
 ```go

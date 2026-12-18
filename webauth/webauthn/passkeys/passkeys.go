@@ -231,7 +231,8 @@ func (h *Handler) BeginRegistration(rw http.ResponseWriter, r *http.Request) {
 var FinishRegistrationEndpoint = jsonapi.Endpoint[struct{}, struct{}]{}
 
 func webauthError(err error) slog.Attr {
-	if werr, ok := err.(*protocol.Error); ok {
+	var werr *protocol.Error
+	if errors.As(err, &werr) {
 		return slog.Group("webauthn_error", "type", werr.Type, "details", werr.Details, "dev_info", werr.DevInfo, "err", werr.Err)
 	}
 	return slog.Attr{}
@@ -351,23 +352,34 @@ func (h *Handler) FinishAuthentication(rw http.ResponseWriter, r *http.Request) 
 		writeSessionError(rw, logger, err)
 		return
 	}
+	if session == nil {
+		logger.Error("invalid session data")
+		jsonapi.WriteErrorMsg(rw, "invalid session data", http.StatusBadRequest)
+		return
+	}
 
+	var lookupErr error
 	handler := func(_, userHandle []byte) (webauthn.User, error) {
 		uid, err := NewUserID(userHandle)
 		if err != nil {
-			logger.Error("invalid user handle", "error", err.Error())
 			return nil, fmt.Errorf("invalid user handle: %w", err)
 		}
 		user, err := h.um.Lookup(ctx, uid)
 		if err != nil {
-			logger.Error("failed to lookup user", "user_id", uid.String(), "error", err.Error())
-			return nil, fmt.Errorf("failed to lookup user: %w", err)
+			if !errors.Is(err, ErrUserNotFound) {
+				lookupErr = err
+			}
+			return nil, fmt.Errorf("failed to lookup user %s: %w", uid.String(), err)
 		}
 		return user, nil
 	}
 	user, cred, err := h.w.FinishPasskeyLogin(handler, *session, r)
 	if err != nil {
 		logger.Error("failed to finish discoverable login", "error", err.Error(), webauthError(err))
+		if lookupErr != nil {
+			jsonapi.WriteErrorMsg(rw, "failed to lookup user", http.StatusInternalServerError)
+			return
+		}
 		jsonapi.WriteErrorMsg(rw, "authentication failed", http.StatusUnauthorized)
 		return
 	}
