@@ -73,6 +73,16 @@ ErrAlreadyRegistered may be returned, possibly wrapped, by an EmailValidator
 to refuse an email address that is already registered, which the Handler
 reports as a conflict rather than as a bad request.
 
+### ErrRegistrationRefused
+```go
+ErrRegistrationRefused = errors.New("passkeys: registration refused")
+
+```
+ErrRegistrationRefused may be returned, possibly wrapped, by a
+RegistrantFunc or RegistrationStore.StoreRegistered to refuse a registration
+that the application does not allow, eg. one whose sign-up has expired or
+was already used. The Handler reports it as http.StatusForbidden.
+
 ### ErrSessionNotFound
 ```go
 ErrSessionNotFound = errors.New("passkeys: session not found or expired")
@@ -133,13 +143,15 @@ have an entry in the user database.
 ### Type BeginRegistrationRequest
 ```go
 type BeginRegistrationRequest struct {
-	Email       string `json:"email"`
-	DisplayName string `json:"display_name"`
+	Email       string `json:"email,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
+	Ticket      string `json:"ticket,omitempty"`
 }
 ```
 BeginRegistrationRequest represents the request body for beginning the
 registration process, the client should send a JSON object with the user's
-email address and display name.
+email address and display name, or, when WithRegistrant is used, whatever
+the RegistrantFunc requires, eg. a sign-up token in Ticket.
 
 
 ### Type EmailValidator
@@ -200,9 +212,10 @@ is reported as http.StatusUnauthorized.
 ```go
 func (h *Handler) FinishRegistration(rw http.ResponseWriter, r *http.Request)
 ```
-FinishRegistration completes the registration begun by BeginRegistration,
-storing the user with their new credential and, if WithLoginOnRegistration
-is set, logging them in.
+FinishRegistration completes the registration begun by
+BeginRegistration, storing the user with their new credential, using
+RegistrationStore.StoreRegistered if the UserDatabase implements it, and,
+if WithLoginOnRegistration is set, logging them in.
 
 
 ```go
@@ -253,6 +266,17 @@ func WithNewUserID(fn func(context.Context) (UserID, error)) HandlerOption
 WithNewUserID sets the function that chooses the ID of a user who begins to
 register, eg. by allocating the primary key of their record. The default is
 NewRandomUserID. See UserID for what is required of an ID.
+
+
+```go
+func WithRegistrant(fn RegistrantFunc) HandlerOption
+```
+WithRegistrant sets the function that determines who is registering,
+in place of the email address and display name sent by the client. It allows
+an application to require that registration follow a step of its own,
+such as verifying the email address, and with RegistrationStore to complete
+that step atomically with storing the new user. An EmailValidator is applied
+to the email address it returns.
 
 
 ```go
@@ -329,6 +353,22 @@ LoginManager defines the interface for managing logged in users who have
 authenticated using a passkey.
 
 
+### Type PendingRegistration
+```go
+type PendingRegistration struct {
+	// User is the user being registered.
+	User *User
+	// Ticket is the opaque value supplied by the application's
+	// RegistrantFunc, if any, and handed to RegistrationStore.StoreRegistered.
+	Ticket string
+	// Session is the WebAuthn session data for the ceremony.
+	Session *webauthn.SessionData
+}
+```
+PendingRegistration is the state of a registration ceremony kept between its
+'begin' and 'finish' requests.
+
+
 ### Type RAMUserDatabase
 ```go
 type RAMUserDatabase struct {
@@ -363,13 +403,60 @@ func (um RAMUserDatabase) Store(_ context.Context, user *User) error
 
 
 
+### Type Registrant
+```go
+type Registrant struct {
+	Email       string
+	DisplayName string
+	// Ticket is an opaque value that is kept with the registration
+	// ceremony's state and passed to RegistrationStore.StoreRegistered
+	// when the ceremony finishes, eg. the digest of a verified sign-up's
+	// token. Since it is stored with the ceremony's state it should not be
+	// a secret that is useful by itself.
+	Ticket string
+}
+```
+Registrant identifies the user who is beginning to register, as determined
+by the application rather than by the client, see WithRegistrant.
+
+
+### Type RegistrantFunc
+```go
+type RegistrantFunc func(ctx context.Context, r *http.Request, req BeginRegistrationRequest) (Registrant, error)
+```
+RegistrantFunc determines who is registering from the request that begins a
+registration and its parsed body. An error wrapping ErrRegistrationRefused
+is reported as http.StatusForbidden, one wrapping ErrAlreadyRegistered as
+http.StatusConflict, and any other as http.StatusInternalServerError.
+
+
+### Type RegistrationStore
+```go
+type RegistrationStore interface {
+	StoreRegistered(ctx context.Context, user *User, ticket string) error
+}
+```
+RegistrationStore may be implemented by a UserDatabase that needs to
+complete an application-defined registration, such as a sign-up whose email
+address has been verified, in the same transaction as storing the newly
+registered user. When the UserDatabase supplied to NewHandler implements it,
+FinishRegistration calls StoreRegistered, with the ticket returned by the
+RegistrantFunc (see WithRegistrant), instead of Store.
+
+StoreRegistered should return an error wrapping ErrRegistrationRefused if
+the ticket is no longer valid, eg. because it has expired or was already
+used, and one wrapping ErrAlreadyRegistered if the user's email address has
+been registered since the registration began. Nothing should be stored when
+an error is returned.
+
+
 ### Type SessionManager
 ```go
 type SessionManager interface {
 	// Registering stores the state of a registration ceremony.
-	Registering(ctx context.Context, user *User, sessionData *webauthn.SessionData) (tmpKey string, err error)
+	Registering(ctx context.Context, reg PendingRegistration) (tmpKey string, err error)
 	// Registered returns and removes the state stored by Registering.
-	Registered(ctx context.Context, tmpKey string) (user *User, sessionData *webauthn.SessionData, err error)
+	Registered(ctx context.Context, tmpKey string) (PendingRegistration, error)
 
 	// Authenticating stores the state of an authentication ceremony.
 	Authenticating(ctx context.Context, sessionData *webauthn.SessionData) (tmpKey string, err error)
@@ -436,13 +523,13 @@ Authenticating implements SessionManager.
 
 
 ```go
-func (s *SessionStore) Registered(ctx context.Context, tmpKey string) (*User, *webauthn.SessionData, error)
+func (s *SessionStore) Registered(ctx context.Context, tmpKey string) (PendingRegistration, error)
 ```
 Registered implements SessionManager.
 
 
 ```go
-func (s *SessionStore) Registering(ctx context.Context, user *User, sessionData *webauthn.SessionData) (string, error)
+func (s *SessionStore) Registering(ctx context.Context, reg PendingRegistration) (string, error)
 ```
 Registering implements SessionManager.
 

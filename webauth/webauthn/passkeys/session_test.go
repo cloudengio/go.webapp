@@ -34,21 +34,22 @@ func TestSessionStoreShared(t *testing.T) {
 	user.AddCredential(webauthn.Credential{ID: []byte("cred")})
 	sd := &webauthn.SessionData{Challenge: "c", UserID: user.WebAuthnID(), Expires: time.Now().Add(time.Minute).UTC()}
 
-	key, err := s1.Registering(ctx, user, sd)
+	key, err := s1.Registering(ctx, passkeys.PendingRegistration{User: user, Session: sd})
 	if err != nil {
 		t.Fatal(err)
 	}
-	gotUser, gotSD, err := s2.Registered(ctx, key)
+	reg, err := s2.Registered(ctx, key)
 	if err != nil {
 		t.Fatal(err)
 	}
+	gotUser, gotSD := reg.User, reg.Session
 	if !reflect.DeepEqual(gotUser, user) {
 		t.Errorf("user: got %+v, want %+v", gotUser, user)
 	}
 	if !reflect.DeepEqual(gotSD, sd) {
 		t.Errorf("session: got %+v, want %+v", gotSD, sd)
 	}
-	if _, _, err := s1.Registered(ctx, key); !errors.Is(err, passkeys.ErrSessionNotFound) {
+	if _, err := s1.Registered(ctx, key); !errors.Is(err, passkeys.ErrSessionNotFound) {
 		t.Errorf("second Registered: got %v, want ErrSessionNotFound", err)
 	}
 
@@ -74,7 +75,7 @@ func TestSessionStoreKinds(t *testing.T) {
 	s := passkeys.NewMemorySessionStore()
 	user := newUser(t)
 	sd := &webauthn.SessionData{Challenge: "c"}
-	regKey, err := s.Registering(ctx, user, sd)
+	regKey, err := s.Registering(ctx, passkeys.PendingRegistration{User: user, Session: sd})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +86,7 @@ func TestSessionStoreKinds(t *testing.T) {
 	if _, err := s.Authenticated(ctx, regKey); !errors.Is(err, passkeys.ErrSessionNotFound) {
 		t.Errorf("Authenticated with a registration key: got %v", err)
 	}
-	if _, _, err := s.Registered(ctx, authKey); !errors.Is(err, passkeys.ErrSessionNotFound) {
+	if _, err := s.Registered(ctx, authKey); !errors.Is(err, passkeys.ErrSessionNotFound) {
 		t.Errorf("Registered with an authentication key: got %v", err)
 	}
 	for _, key := range []string{"", "unknown", strings.Repeat("k", 1000), "../../etc"} {
@@ -94,14 +95,17 @@ func TestSessionStoreKinds(t *testing.T) {
 		}
 	}
 	// The unused sessions are still there to be finished properly.
-	if _, _, err := s.Registered(ctx, regKey); err != nil {
+	if _, err := s.Registered(ctx, regKey); err != nil {
 		t.Errorf("Registered: %v", err)
 	}
 	if _, err := s.Authenticated(ctx, authKey); err != nil {
 		t.Errorf("Authenticated: %v", err)
 	}
-	if _, err := s.Registering(ctx, nil, sd); err == nil {
+	if _, err := s.Registering(ctx, passkeys.PendingRegistration{Session: sd}); err == nil {
 		t.Error("Registering accepted a nil user")
+	}
+	if _, err := s.Registering(ctx, passkeys.PendingRegistration{User: user}); err == nil {
+		t.Error("Registering accepted nil session data")
 	}
 	if _, err := s.Authenticating(ctx, nil); err == nil {
 		t.Error("Authenticating accepted nil session data")

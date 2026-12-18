@@ -144,7 +144,7 @@ func TestRAMUserDatabase(t *testing.T) {
 		UserID:    user.WebAuthnID(),
 	}
 
-	tmpKey, err := db.Registering(ctx, user, sessionData)
+	tmpKey, err := db.Registering(ctx, passkeys.PendingRegistration{User: user, Ticket: "t", Session: sessionData})
 	if err != nil {
 		t.Fatalf("Registering failed: %v", err)
 	}
@@ -152,9 +152,13 @@ func TestRAMUserDatabase(t *testing.T) {
 		t.Error("expected non-empty temporary key")
 	}
 
-	retrievedUser, retrievedSession, err := db.Registered(ctx, tmpKey)
+	reg, err := db.Registered(ctx, tmpKey)
 	if err != nil {
 		t.Fatalf("Registered failed: %v", err)
+	}
+	retrievedUser, retrievedSession := reg.User, reg.Session
+	if reg.Ticket != "t" {
+		t.Errorf("ticket: got %q, want %q", reg.Ticket, "t")
 	}
 	if !reflect.DeepEqual(retrievedUser, user) {
 		t.Errorf("registered returned different user data")
@@ -222,7 +226,7 @@ func TestHandler_FinishRegistration(t *testing.T) {
 		Challenge: "test-challenge",
 		UserID:    user.WebAuthnID(),
 	}
-	tmpKey, err := db.Registering(t.Context(), user, sessionData)
+	tmpKey, err := db.Registering(t.Context(), passkeys.PendingRegistration{User: user, Session: sessionData})
 	if err != nil {
 		t.Fatal(err)
 	}

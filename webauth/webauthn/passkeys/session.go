@@ -34,14 +34,26 @@ var ErrSessionNotFound = errors.New("passkeys: session not found or expired")
 // must remove it, so that each ceremony can be finished at most once.
 type SessionManager interface {
 	// Registering stores the state of a registration ceremony.
-	Registering(ctx context.Context, user *User, sessionData *webauthn.SessionData) (tmpKey string, err error)
+	Registering(ctx context.Context, reg PendingRegistration) (tmpKey string, err error)
 	// Registered returns and removes the state stored by Registering.
-	Registered(ctx context.Context, tmpKey string) (user *User, sessionData *webauthn.SessionData, err error)
+	Registered(ctx context.Context, tmpKey string) (PendingRegistration, error)
 
 	// Authenticating stores the state of an authentication ceremony.
 	Authenticating(ctx context.Context, sessionData *webauthn.SessionData) (tmpKey string, err error)
 	// Authenticated returns and removes the state stored by Authenticating.
 	Authenticated(ctx context.Context, tmpKey string) (sessionData *webauthn.SessionData, err error)
+}
+
+// PendingRegistration is the state of a registration ceremony kept between
+// its 'begin' and 'finish' requests.
+type PendingRegistration struct {
+	// User is the user being registered.
+	User *User
+	// Ticket is the opaque value supplied by the application's
+	// RegistrantFunc, if any, and handed to RegistrationStore.StoreRegistered.
+	Ticket string
+	// Session is the WebAuthn session data for the ceremony.
+	Session *webauthn.SessionData
 }
 
 // DefaultSessionTTL is how long a ceremony's state is kept when
@@ -128,6 +140,7 @@ const (
 // sessionState is what is stored for a ceremony.
 type sessionState struct {
 	User    *UserData            `json:"user,omitempty"`
+	Ticket  string               `json:"ticket,omitempty"`
 	Session webauthn.SessionData `json:"session"`
 }
 
@@ -180,28 +193,28 @@ func (s *SessionStore) finish(ctx context.Context, kind, tmpKey string) (session
 }
 
 // Registering implements SessionManager.
-func (s *SessionStore) Registering(ctx context.Context, user *User, sessionData *webauthn.SessionData) (string, error) {
-	if user == nil || sessionData == nil {
+func (s *SessionStore) Registering(ctx context.Context, reg PendingRegistration) (string, error) {
+	if reg.User == nil || reg.Session == nil {
 		return "", errors.New("passkeys: nil user or session data")
 	}
-	d := user.Data()
-	return s.begin(ctx, registrationKind, sessionState{User: &d, Session: *sessionData})
+	d := reg.User.Data()
+	return s.begin(ctx, registrationKind, sessionState{User: &d, Ticket: reg.Ticket, Session: *reg.Session})
 }
 
 // Registered implements SessionManager.
-func (s *SessionStore) Registered(ctx context.Context, tmpKey string) (*User, *webauthn.SessionData, error) {
+func (s *SessionStore) Registered(ctx context.Context, tmpKey string) (PendingRegistration, error) {
 	state, err := s.finish(ctx, registrationKind, tmpKey)
 	if err != nil {
-		return nil, nil, err
+		return PendingRegistration{}, err
 	}
 	if state.User == nil {
-		return nil, nil, errors.New("passkeys: registration session has no user")
+		return PendingRegistration{}, errors.New("passkeys: registration session has no user")
 	}
 	user, err := NewUserFromData(*state.User)
 	if err != nil {
-		return nil, nil, err
+		return PendingRegistration{}, err
 	}
-	return user, &state.Session, nil
+	return PendingRegistration{User: user, Ticket: state.Ticket, Session: &state.Session}, nil
 }
 
 // Authenticating implements SessionManager.

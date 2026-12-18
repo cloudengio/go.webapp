@@ -27,6 +27,22 @@ type UserDatabase interface {
 	Lookup(ctx context.Context, uid UserID) (*User, error)
 }
 
+// RegistrationStore may be implemented by a UserDatabase that needs to
+// complete an application-defined registration, such as a sign-up whose
+// email address has been verified, in the same transaction as storing the
+// newly registered user. When the UserDatabase supplied to NewHandler
+// implements it, FinishRegistration calls StoreRegistered, with the ticket
+// returned by the RegistrantFunc (see WithRegistrant), instead of Store.
+//
+// StoreRegistered should return an error wrapping ErrRegistrationRefused if
+// the ticket is no longer valid, eg. because it has expired or was already
+// used, and one wrapping ErrAlreadyRegistered if the user's email address
+// has been registered since the registration began. Nothing should be stored
+// when an error is returned.
+type RegistrationStore interface {
+	StoreRegistered(ctx context.Context, user *User, ticket string) error
+}
+
 // RAMUserDatabase is an in-memory UserDatabase and SessionManager, for tests
 // and examples.
 type RAMUserDatabase struct {
