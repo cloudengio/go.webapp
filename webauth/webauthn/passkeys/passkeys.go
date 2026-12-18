@@ -35,6 +35,34 @@ type WebAuthn interface {
 // which the Handler reports as a conflict rather than as a bad request.
 var ErrAlreadyRegistered = errors.New("passkeys: already registered")
 
+// ErrRegistrationRefused may be returned, possibly wrapped, by a
+// RegistrantFunc or RegistrationStore.StoreRegistered to refuse a
+// registration that the application does not allow, eg. one whose sign-up
+// has expired or was already used. The Handler reports it as
+// http.StatusForbidden.
+var ErrRegistrationRefused = errors.New("passkeys: registration refused")
+
+// Registrant identifies the user who is beginning to register, as
+// determined by the application rather than by the client, see
+// WithRegistrant.
+type Registrant struct {
+	Email       string
+	DisplayName string
+	// Ticket is an opaque value that is kept with the registration
+	// ceremony's state and passed to RegistrationStore.StoreRegistered
+	// when the ceremony finishes, eg. the digest of a verified sign-up's
+	// token. Since it is stored with the ceremony's state it should not be
+	// a secret that is useful by itself.
+	Ticket string
+}
+
+// RegistrantFunc determines who is registering from the request that begins
+// a registration and its parsed body. An error wrapping
+// ErrRegistrationRefused is reported as http.StatusForbidden, one wrapping
+// ErrAlreadyRegistered as http.StatusConflict, and any other as
+// http.StatusInternalServerError.
+type RegistrantFunc func(ctx context.Context, r *http.Request, req BeginRegistrationRequest) (Registrant, error)
+
 // EmailValidator defines an interface for validating the email address
 // supplied when a user begins to register. An error refuses the
 // registration: one wrapping ErrAlreadyRegistered with http.StatusConflict,
@@ -60,6 +88,7 @@ type options struct {
 	mediationRequirement protocol.CredentialMediationRequirement
 	registrationOptions  []webauthn.RegistrationOption
 	newUserID            func(context.Context) (UserID, error)
+	registrant           RegistrantFunc
 	loginOnRegistration  bool
 }
 
@@ -101,6 +130,18 @@ func WithRegistrationOptions(opts ...webauthn.RegistrationOption) HandlerOption 
 func WithNewUserID(fn func(context.Context) (UserID, error)) HandlerOption {
 	return func(o *options) {
 		o.newUserID = fn
+	}
+}
+
+// WithRegistrant sets the function that determines who is registering,
+// in place of the email address and display name sent by the client. It
+// allows an application to require that registration follow a step of its
+// own, such as verifying the email address, and with RegistrationStore to
+// complete that step atomically with storing the new user. An EmailValidator
+// is applied to the email address it returns.
+func WithRegistrant(fn RegistrantFunc) HandlerOption {
+	return func(o *options) {
+		o.registrant = fn
 	}
 }
 
@@ -150,10 +191,13 @@ var BeginRegistrationEndpoint = jsonapi.Endpoint[
 	*protocol.PublicKeyCredentialCreationOptions]{}
 
 // BeginRegistrationRequest represents the request body for beginning the registration process,
-// the client should send a JSON object with the user's email address and display name.
+// the client should send a JSON object with the user's email address and display name,
+// or, when WithRegistrant is used, whatever the RegistrantFunc requires, eg. a
+// sign-up token in Ticket.
 type BeginRegistrationRequest struct {
-	Email       string `json:"email"`
-	DisplayName string `json:"display_name"`
+	Email       string `json:"email,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
+	Ticket      string `json:"ticket,omitempty"`
 }
 
 // BeginRegistration starts the registration process for a user.
@@ -169,17 +213,9 @@ func (h *Handler) BeginRegistration(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if h.opts.emailValidator != nil {
-		if err := h.opts.emailValidator.Validate(ctx, req.Email); err != nil {
-			if errors.Is(err, ErrAlreadyRegistered) {
-				logger.Info("email address already registered", "email", req.Email)
-				jsonapi.WriteErrorMsg(rw, "already registered", http.StatusConflict)
-				return
-			}
-			logger.Error("invalid email address", "email", req.Email, "err", err.Error())
-			jsonapi.WriteErrorMsg(rw, "invalid email address", http.StatusBadRequest)
-			return
-		}
+	reg, ok := h.registrant(rw, r, logger, req)
+	if !ok {
+		return
 	}
 
 	uid, err := h.opts.newUserID(ctx)
@@ -188,7 +224,7 @@ func (h *Handler) BeginRegistration(rw http.ResponseWriter, r *http.Request) {
 		jsonapi.WriteErrorMsg(rw, "failed to create user", http.StatusInternalServerError)
 		return
 	}
-	user, err := NewUser(uid, req.Email, req.DisplayName)
+	user, err := NewUser(uid, reg.Email, reg.DisplayName)
 	if err != nil {
 		logger.Error("failed to create user", "err", err.Error())
 		jsonapi.WriteErrorMsg(rw, "failed to create user", http.StatusInternalServerError)
@@ -203,7 +239,7 @@ func (h *Handler) BeginRegistration(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tmpKey, err := h.sm.Registering(ctx, user, session)
+	tmpKey, err := h.sm.Registering(ctx, PendingRegistration{User: user, Ticket: reg.Ticket, Session: session})
 	if err != nil {
 		logger.Error("failed to begin registration", "err", err.Error())
 		jsonapi.WriteErrorMsg(rw, "failed to begin registration", http.StatusInternalServerError)
@@ -220,6 +256,59 @@ func (h *Handler) BeginRegistration(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	logger.Info("registration started", "user_id", user.ID().String(), "webauthn_name", user.WebAuthnName())
+}
+
+// registrant determines who is registering and validates their email
+// address, writing an error response and returning false on failure.
+func (h *Handler) registrant(rw http.ResponseWriter, r *http.Request, logger *slog.Logger, req BeginRegistrationRequest) (Registrant, bool) {
+	ctx := r.Context()
+	reg := Registrant{Email: req.Email, DisplayName: req.DisplayName}
+	if h.opts.registrant != nil {
+		var err error
+		if reg, err = h.opts.registrant(ctx, r, req); err != nil {
+			writeRegistrationError(rw, logger, "registrant not allowed", err)
+			return Registrant{}, false
+		}
+	}
+	if h.opts.emailValidator == nil {
+		return reg, true
+	}
+	if err := h.opts.emailValidator.Validate(ctx, reg.Email); err != nil {
+		if errors.Is(err, ErrAlreadyRegistered) {
+			logger.Info("email address already registered", "email", reg.Email)
+			jsonapi.WriteErrorMsg(rw, "already registered", http.StatusConflict)
+			return Registrant{}, false
+		}
+		logger.Error("invalid email address", "email", reg.Email, "err", err.Error())
+		jsonapi.WriteErrorMsg(rw, "invalid email address", http.StatusBadRequest)
+		return Registrant{}, false
+	}
+	return reg, true
+}
+
+// writeRegistrationError reports an error from a RegistrantFunc or
+// RegistrationStore.
+func writeRegistrationError(rw http.ResponseWriter, logger *slog.Logger, msg string, err error) {
+	switch {
+	case errors.Is(err, ErrRegistrationRefused):
+		logger.Info(msg, "error", err.Error())
+		jsonapi.WriteErrorMsg(rw, "registration refused", http.StatusForbidden)
+	case errors.Is(err, ErrAlreadyRegistered):
+		logger.Info(msg, "error", err.Error())
+		jsonapi.WriteErrorMsg(rw, "already registered", http.StatusConflict)
+	default:
+		logger.Error(msg, "error", err.Error())
+		jsonapi.WriteErrorMsg(rw, "failed to register", http.StatusInternalServerError)
+	}
+}
+
+// store stores a newly registered user, using RegistrationStore if the
+// UserDatabase implements it.
+func (h *Handler) store(ctx context.Context, reg PendingRegistration) error {
+	if rs, ok := h.um.(RegistrationStore); ok {
+		return rs.StoreRegistered(ctx, reg.User, reg.Ticket)
+	}
+	return h.um.Store(ctx, reg.User)
 }
 
 // FinishRegistrationEndpoint represents the endpoint for finishing the registration process.
@@ -239,8 +328,9 @@ func webauthError(err error) slog.Attr {
 }
 
 // FinishRegistration completes the registration begun by BeginRegistration,
-// storing the user with their new credential and, if WithLoginOnRegistration
-// is set, logging them in.
+// storing the user with their new credential, using
+// RegistrationStore.StoreRegistered if the UserDatabase implements it, and,
+// if WithLoginOnRegistration is set, logging them in.
 func (h *Handler) FinishRegistration(rw http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	logger := h.opts.logger.With("method", "FinishRegistration")
@@ -252,12 +342,13 @@ func (h *Handler) FinishRegistration(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, sessionData, err := h.sm.Registered(ctx, sessionKey)
+	reg, err := h.sm.Registered(ctx, sessionKey)
 	if err != nil {
 		writeSessionError(rw, logger, err)
 		return
 	}
 
+	user, sessionData := reg.User, reg.Session
 	if user == nil || sessionData == nil {
 		logger.Error("invalid session data")
 		jsonapi.WriteErrorMsg(rw, "invalid session data", http.StatusBadRequest)
@@ -272,9 +363,8 @@ func (h *Handler) FinishRegistration(rw http.ResponseWriter, r *http.Request) {
 
 	user.AddCredential(*cred)
 
-	if err := h.um.Store(ctx, user); err != nil {
-		logger.Error("failed to store user", "error", err.Error())
-		jsonapi.WriteErrorMsg(rw, "failed to store user", http.StatusInternalServerError)
+	if err := h.store(ctx, reg); err != nil {
+		writeRegistrationError(rw, logger, "failed to store user", err)
 		return
 	}
 
