@@ -20,10 +20,9 @@ vite that serves UI content with live reload capabilities.
 ```go
 func NewServer(ctx context.Context, dir, binary string, args ...string) *DevServer
 ```
-NewServer creates a new DevServer instance that will manage the lifecycle
-of the supplied exec.Cmd instance. The stdout of the command is scanned
-line-by-line and passed to the supplied URLExtractor function until a URL is
-successfully extracted.
+NewServer creates a new DevServer that will run binary with args in dir.
+The process is killed when ctx is cancelled. It is started by
+StartAndWaitForURL, which describes how its output is handled.
 
 
 
@@ -32,18 +31,31 @@ successfully extracted.
 ```go
 func (ds *DevServer) Close()
 ```
-CloseStdout closes the stdout from the dev server process and will prevent
-any further output from being processed or forwarded to the writer supplied
-to StartAndWaitForURL.
+Close closes the stdout from the dev server process and will prevent any
+further output from being processed or forwarded to the writer supplied to
+StartAndWaitForURL.
 
 
 ```go
 func (ds *DevServer) StartAndWaitForURL(ctx context.Context, writer io.Writer, extractor URLExtractor) (*url.URL, error)
 ```
 StartAndWaitForURL starts the dev server and waits until a URL is extracted
-from its output using the supplied URLExtractor function. The context can be
-used to cancel the wait operation. If the context is cancelled before a URL
-is extracted an error is returned.
+from its output using the supplied URLExtractor function. The dev server's
+stdout and stderr are forwarded to writer, if non-nil, but only stdout
+is passed to the extractor. The context can be used to cancel the wait
+operation. If the context is cancelled, or the dev server exits, before a
+URL is extracted an error is returned. If the context is cancelled or the
+extractor returns an error, the dev server is killed. Wait reports when the
+dev server exits. StartAndWaitForURL may be called only once.
+
+
+```go
+func (ds *DevServer) Wait() error
+```
+Wait waits for the dev server started by StartAndWaitForURL to exit
+and returns the error, if any, from starting or waiting for it, as for
+exec.Cmd.Wait. It may be called more than once, and returns an error at once
+if the dev server was never started.
 
 
 
