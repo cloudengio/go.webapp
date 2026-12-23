@@ -66,6 +66,15 @@ bound to 127.0.0.1 or ::1. By default, it enforces loopback connections,
 validates Host headers against DNS rebinding, blocks cross-site browser
 requests, and sets defensive response headers.
 
+### Func ValidateLoopbackListen
+```go
+func ValidateLoopbackListen(addr string) error
+```
+ValidateLoopbackListen returns an error unless addr, a host:port listen
+address, names a loopback host: localhost or a loopback IP address such
+as 127.0.0.1 or ::1. An empty host, which listens on every interface,
+is rejected.
+
 
 
 ## Types
