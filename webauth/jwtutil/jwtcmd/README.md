@@ -61,12 +61,22 @@ ResolveKeys returns the keys named by specs from the key store in ctx.
 func RunIssuer(ctx context.Context, cfg IssuerConfig, fv IssuerFlags, opts ...IssuerOption) error
 ```
 RunIssuer runs a temporary server, on the loopback address fv.Address,
-that sets a JWT cookie as configured by cfg in any browser that visits its
-authentication URL, a random path under /auth/ unless fv.FixedURLPath is
-set. The JWT is signed with cfg.SigningKey from the key store in ctx. The
-server uses TLS when cfg.TLSCerts, merged with fv's TLS flags, enables it;
-a self-signed certificate cached in a keychain item uses the read/write
-keychain filesystem in ctx (see keyscmd.ReadWriteKeychainFSFromContext).
+that sets a JWT cookie as configured by cfg in any browser that visits
+its authentication URL, a random path under /auth/ unless fv.FixedURLPath
+is set. The JWT is signed with cfg.SigningKey from the key store in ctx.
+Only requests from loopback clients, with a Host header that names
+a loopback host and the server's port, and that were not initiated
+cross-site are served (see websec.NewLocalhostHandler); in particular this
+defends against DNS rebinding. The server uses TLS when cfg.TLSCerts,
+merged with fv's TLS flags, enables it; a self-signed certificate cached
+in a keychain item uses the read/write keychain filesystem in ctx (see
+keyscmd.ReadWriteKeychainFSFromContext). Unless configured otherwise,
+a self-signed certificate uses ECDSA P-256, rather than the ML-DSA-65
+default of webappcmd.ServerTLSConfig, since browsers do not yet support
+ML-DSA certificates.
+
+Only GET requests issue a cookie, and speculative prefetch and prerender
+requests are refused, so that neither consumes a OneShot server.
 
 Before serving, RunIssuer creates a cookie to check that it is within the
 size that browsers accept (see cookies.CheckSize), since a browser silently
@@ -209,7 +219,7 @@ type IssuerConfig struct {
 	SigningKey keys.KeySpec              `yaml:"jwt_signing_key" doc:"jwt signing key spec"`
 	Algorithm  Algorithm                 `yaml:"jwt_algorithm,omitempty" doc:"signing algorithm for jwt create: mldsa44 (default) or ed25519"`
 	Redirect   string                    `yaml:"redirect" doc:"URL to redirect to after setting the cookie"`
-	TLSCerts   webappcmd.ServerTLSConfig `yaml:"tls_certs,omitempty" doc:"TLS certificate and policy configuration for serving HTTPS"`
+	TLSCerts   webappcmd.ServerTLSConfig `yaml:"tls_certs,omitempty" doc:"TLS certificate and policy configuration for serving HTTPS; self-signed certificates default to ecdsa-p256 since browsers do not yet support ML-DSA certificates"`
 }
 ```
 IssuerConfig configures the issuer of JWT cookies, see RunIssuer.

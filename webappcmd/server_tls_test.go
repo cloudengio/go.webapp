@@ -5,6 +5,7 @@
 package webappcmd_test
 
 import (
+	"crypto/x509"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -91,8 +92,46 @@ func TestServerTLSConfigTLSConfig(t *testing.T) {
 		t.Errorf("expected the cached certificate to be reused")
 	}
 
+	// A half-configured cert/key pair is reported as enabled, and is an
+	// error, rather than silently disabling TLS.
+	half := webappcmd.ServerTLSConfig{TLSCertConfig: webapp.TLSCertConfig{CertFile: "c"}}
+	if !half.Enabled() {
+		t.Errorf("expected a cert file alone to report TLS as enabled")
+	}
+	if _, err := half.TLSConfig(ctx); err == nil || !strings.Contains(err.Error(), "cert_file and key_file") {
+		t.Errorf("cert file alone: got %v", err)
+	}
+
 	_, err = webappcmd.ServerTLSConfig{SelfSignedKeychainItem: "item"}.TLSConfig(ctx)
 	if err == nil || !strings.Contains(err.Error(), "no keychain is available") {
 		t.Errorf("keychain item without a keychain: got %v", err)
+	}
+}
+
+func TestServerTLSConfigDefaultAlgorithm(t *testing.T) {
+	ctx := t.Context()
+	for _, tc := range []struct {
+		cfg  webappcmd.ServerTLSConfig
+		opts []webappcmd.ServerTLSOption
+		want x509.PublicKeyAlgorithm
+	}{
+		// WithServerTLSDefaultAlgorithm applies when no algorithm is configured...
+		{webappcmd.ServerTLSConfig{SelfSigned: true},
+			[]webappcmd.ServerTLSOption{webappcmd.WithServerTLSDefaultAlgorithm(webapp.SelfSignedKeyECDSAP256)}, x509.ECDSA},
+		// ...but not when one is.
+		{webappcmd.ServerTLSConfig{SelfSigned: true, SelfSignedAlgorithm: webapp.SelfSignedKeyEd25519},
+			[]webappcmd.ServerTLSOption{webappcmd.WithServerTLSDefaultAlgorithm(webapp.SelfSignedKeyECDSAP256)}, x509.Ed25519},
+	} {
+		cfg, err := tc.cfg.TLSConfig(ctx, append(tc.opts, webappcmd.WithServerTLSHosts("127.0.0.1"))...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, err := x509.ParseCertificate(cfg.Certificates[0].Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cert.PublicKeyAlgorithm != tc.want {
+			t.Errorf("%+v: got %v, want %v", tc.cfg, cert.PublicKeyAlgorithm, tc.want)
+		}
 	}
 }

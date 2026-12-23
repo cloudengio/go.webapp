@@ -21,7 +21,7 @@ type IssuerConfig struct {
 	SigningKey keys.KeySpec              `yaml:"jwt_signing_key" doc:"jwt signing key spec"`
 	Algorithm  Algorithm                 `yaml:"jwt_algorithm,omitempty" doc:"signing algorithm for jwt create: mldsa44 (default) or ed25519"`
 	Redirect   string                    `yaml:"redirect" doc:"URL to redirect to after setting the cookie"`
-	TLSCerts   webappcmd.ServerTLSConfig `yaml:"tls_certs,omitempty" doc:"TLS certificate and policy configuration for serving HTTPS"`
+	TLSCerts   webappcmd.ServerTLSConfig `yaml:"tls_certs,omitempty" doc:"TLS certificate and policy configuration for serving HTTPS; self-signed certificates default to ecdsa-p256 since browsers do not yet support ML-DSA certificates"`
 }
 
 // Validate returns an error if the configuration is incomplete or
