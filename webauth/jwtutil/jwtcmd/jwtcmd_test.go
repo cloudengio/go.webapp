@@ -8,8 +8,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,13 +70,13 @@ func TestCreate(t *testing.T) {
 	fv := jwtcmd.CreateFlags{KeyUser: "alice", KeyID: "k1"}
 	keyFile := createKey(t, dir, fv)
 	pubFile := strings.TrimSuffix(keyFile, ".json") + ".pub.json"
-	for _, f := range []string{keyFile, pubFile} {
+	for f, want := range map[string]os.FileMode{keyFile: 0600, pubFile: 0644} {
 		fi, err := os.Stat(f)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if fi.Mode().Perm() != 0600 {
-			t.Errorf("%v: mode %v, want 0600", f, fi.Mode().Perm())
+		if fi.Mode().Perm() != want {
+			t.Errorf("%v: mode %v, want %v", f, fi.Mode().Perm(), want)
 		}
 	}
 
@@ -135,6 +138,17 @@ func TestCreateKeychainAndLoadKeys(t *testing.T) {
 	fv.PublicKey = ""
 	if err := jwtcmd.Create(ctx, fv, "", quiet); !errors.Is(err, keyscmd.ErrUpdateNotAllowed) {
 		t.Errorf("expected ErrUpdateNotAllowed, got %v", err)
+	}
+	// A key file written before the keychain entry is rejected is removed,
+	// along with its public key, so that Create can be retried.
+	bobFile := filepath.Join(dir, "bob.json")
+	if err := jwtcmd.Create(ctx, fv, bobFile, quiet); !errors.Is(err, keyscmd.ErrUpdateNotAllowed) {
+		t.Errorf("expected ErrUpdateNotAllowed, got %v", err)
+	}
+	for _, f := range []string{bobFile, filepath.Join(dir, "bob.pub.json")} {
+		if _, err := os.Stat(f); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%v: expected the file to not exist: %v", f, err)
+		}
 	}
 	fileKey := createKey(t, dir, jwtcmd.CreateFlags{KeyUser: "carol", KeyID: "k3"})
 
@@ -332,9 +346,8 @@ func TestRunIssuerTLS(t *testing.T) {
 	run := startIssuer(ctx, ic, jwtcmd.IssuerFlags{
 		FixedURLPath: "/fixed",
 		ServerTLSFlags: webappcmd.ServerTLSFlags{
-			SelfSigned:          true,
-			SelfSignedAlgorithm: webapp.SelfSignedKeyEd25519,
-			TLSPolicy:           webapp.TLSPolicyTransitional,
+			SelfSigned: true,
+			TLSPolicy:  webapp.TLSPolicyTransitional,
 		},
 	})
 	authURL := run.wait(t)
@@ -345,9 +358,132 @@ func TestRunIssuerTLS(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || len(resp.Cookies()) != 1 || !resp.Cookies()[0].Secure {
 		t.Errorf("got %v, cookies %v", resp.Status, resp.Cookies())
 	}
+	// The issuer's self-signed certificate defaults to ECDSA, which
+	// browsers support, rather than ML-DSA.
+	if resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 {
+		t.Fatalf("no peer certificates")
+	}
+	if got := resp.TLS.PeerCertificates[0].PublicKeyAlgorithm; got != x509.ECDSA {
+		t.Errorf("got certificate key algorithm %v, want ECDSA", got)
+	}
 	cancel()
 	if err := <-run.done; err != nil {
 		t.Errorf("RunIssuer: %v", err)
+	}
+}
+
+// TestRunIssuerRejectsForeignHost checks that the issuer does not issue a
+// cookie to a request whose Host header is not a loopback host on its port,
+// as sent by a browser to a domain that has been re-pointed to 127.0.0.1
+// (DNS rebinding), nor to a cross-site request.
+func TestRunIssuerRejectsForeignHost(t *testing.T) {
+	ctx, spec := loadTestKey(t, jwtcmd.Ed25519)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ic, vc := testConfigs(spec, jwtcmd.Ed25519)
+	run := startIssuer(ctx, ic, jwtcmd.IssuerFlags{FixedURLPath: "/login"})
+	authURL := run.wait(t)
+	u, err := url.Parse(authURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, _ := net.SplitHostPort(u.Host)
+	client := noRedirectClient(false)
+	for _, tc := range []struct {
+		name, host, secFetchSite string
+	}{
+		{"foreign host", "attacker.example:" + port, ""},
+		{"foreign host without port", "attacker.example", ""},
+		{"wrong port", "127.0.0.1:1", ""},
+		{"cross-site", u.Host, "cross-site"},
+	} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, authURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = tc.host
+		if tc.secFetchSite != "" {
+			req.Header.Set("Sec-Fetch-Site", tc.secFetchSite)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("%v: got %v, want %v", tc.name, resp.Status, http.StatusForbidden)
+		}
+		if len(resp.Cookies()) != 0 {
+			t.Errorf("%v: unexpected cookies: %v", tc.name, resp.Cookies())
+		}
+	}
+	// The same URL with a loopback host is served.
+	for _, host := range []string{u.Host, "localhost:" + port} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, authURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = host
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("%v: got %v", host, resp.Status)
+			continue
+		}
+		checkIssuedCookie(ctx, t, resp, vc)
+	}
+	cancel()
+	if err := <-run.done; err != nil {
+		t.Errorf("RunIssuer: %v", err)
+	}
+}
+
+// TestRunIssuerOneShotIgnoresNonNavigation checks that HEAD and POST
+// requests and browser prefetches neither receive a cookie nor shut down a
+// one-shot issuer.
+func TestRunIssuerOneShotIgnoresNonNavigation(t *testing.T) {
+	ctx, spec := loadTestKey(t, jwtcmd.Ed25519)
+	ic, vc := testConfigs(spec, jwtcmd.Ed25519)
+	run := startIssuer(ctx, ic, jwtcmd.IssuerFlags{OneShot: true})
+	authURL := run.wait(t)
+	client := noRedirectClient(false)
+	for _, tc := range []struct {
+		method, header, value string
+		want                  int
+	}{
+		{http.MethodHead, "", "", http.StatusMethodNotAllowed},
+		{http.MethodPost, "", "", http.StatusMethodNotAllowed},
+		{http.MethodGet, "Sec-Purpose", "prefetch", http.StatusServiceUnavailable},
+		{http.MethodGet, "Sec-Purpose", "prefetch;prerender", http.StatusServiceUnavailable},
+		{http.MethodGet, "Purpose", "prefetch", http.StatusServiceUnavailable},
+	} {
+		req, err := http.NewRequestWithContext(t.Context(), tc.method, authURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.header != "" {
+			req.Header.Set(tc.header, tc.value)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.want || len(resp.Cookies()) != 0 {
+			t.Errorf("%v %v=%v: got %v, cookies %v, want %v", tc.method, tc.header, tc.value, resp.Status, resp.Cookies(), tc.want)
+		}
+	}
+	// The server is still running and issues a cookie to a GET.
+	resp := get(t, client, authURL)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("got %v", resp.Status)
+	}
+	checkIssuedCookie(ctx, t, resp, vc)
+	if err := <-run.done; err != nil {
+		t.Fatalf("one-shot issuer: %v", err)
 	}
 }
 

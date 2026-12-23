@@ -85,14 +85,19 @@ func Create(ctx context.Context, fv CreateFlags, keyFile string, opts ...CreateO
 	if err != nil {
 		return err
 	}
-	if fv.KeychainItem != "" {
-		if err := addToKeychain(ctx, fv.KeychainItem, fv.Update, info); err != nil {
-			return err
-		}
-	}
 	if keyFile != "" {
 		if err := keyscmd.SafeWriteKeyInfoJSON(ctx, info, keyFile, 0600); err != nil {
 			return fmt.Errorf("failed to write the private key to %q: %w", keyFile, err)
+		}
+	}
+	if fv.KeychainItem != "" {
+		if err := addToKeychain(ctx, fv.KeychainItem, fv.Update, info); err != nil {
+			// Remove a key file that was created above, so that Create can
+			// be retried without --update.
+			if !fv.Update && keyFile != "" && !keyscmd.IsStdoutStdin(keyFile) {
+				_ = localfs.New().Delete(ctx, keyFile)
+			}
+			return err
 		}
 	}
 	if pubFile != "" {
@@ -115,6 +120,11 @@ func checkCreate(ctx context.Context, fv CreateFlags, keyFile, user, id string) 
 	}
 	if keyFile == "" && fv.KeychainItem == "" {
 		return "", "", fmt.Errorf("a key file or --keychain-item is required")
+	}
+	if fv.KeychainItem != "" {
+		if _, ok := keyscmd.ReadWriteKeychainFSFromContext(ctx); !ok {
+			return "", "", fmt.Errorf("no keychain is available to add the key to keychain item %q", fv.KeychainItem)
+		}
 	}
 	pubFile, err := publicKeyFile(keyFile, fv.PublicKey, user, id)
 	if err != nil {
@@ -193,7 +203,7 @@ func writePublicKey(ctx context.Context, info keys.Info, dst string) error {
 	if err != nil {
 		return fmt.Errorf("failed to marshal the public key: %w", err)
 	}
-	if err := localfs.New().WriteFileCtx(ctx, dst, out, 0600); err != nil {
+	if err := localfs.New().WriteFileCtx(ctx, dst, out, 0644); err != nil { //nolint:gosec // a public key is not secret.
 		return fmt.Errorf("failed to write the public key to %q: %w", dst, err)
 	}
 	return nil

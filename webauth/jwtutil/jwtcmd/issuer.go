@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -101,9 +102,19 @@ func WithReady(fn func(url string)) IssuerOption {
 // that sets a JWT cookie as configured by cfg in any browser that visits its
 // authentication URL, a random path under /auth/ unless fv.FixedURLPath is
 // set. The JWT is signed with cfg.SigningKey from the key store in ctx.
+// Only requests from loopback clients, with a Host header that names a
+// loopback host and the server's port, and that were not initiated
+// cross-site are served (see websec.NewLocalhostHandler); in particular
+// this defends against DNS rebinding.
 // The server uses TLS when cfg.TLSCerts, merged with fv's TLS flags, enables
 // it; a self-signed certificate cached in a keychain item uses the read/write
 // keychain filesystem in ctx (see keyscmd.ReadWriteKeychainFSFromContext).
+// Unless configured otherwise, a self-signed certificate uses ECDSA P-256,
+// rather than the ML-DSA-65 default of webappcmd.ServerTLSConfig, since
+// browsers do not yet support ML-DSA certificates.
+//
+// Only GET requests issue a cookie, and speculative prefetch and prerender
+// requests are refused, so that neither consumes a OneShot server.
 //
 // Before serving, RunIssuer creates a cookie to check that it is within the
 // size that browsers accept (see cookies.CheckSize), since a browser silently
@@ -156,26 +167,12 @@ func RunIssuer(ctx context.Context, cfg IssuerConfig, fv IssuerFlags, opts ...Is
 			stop()
 		}
 	})
-	srv := &http.Server{
-		Handler:           onlyPath(authPath, issue),
-		TLSConfig:         tlsCfg,
-		ReadHeaderTimeout: 10 * time.Second,
-		BaseContext:       func(net.Listener) context.Context { return ctx },
+	srv, err := newIssuerServer(ctx, ln.Addr(), onlyPath(authPath, issue), tlsCfg)
+	if err != nil {
+		return err
 	}
 	o.announce(ctx, ServerURL(ln.Addr().String(), tlsCfg != nil)+authPath, redirect, fv.OpenBrowser)
-	if tlsCfg != nil {
-		err = webapp.ServeTLSWithShutdown(serveCtx, ln, srv, issuerShutdownGrace)
-	} else {
-		err = webapp.ServeWithShutdown(serveCtx, ln, srv, issuerShutdownGrace)
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		// Shutdown waits for connections that have been opened but not yet
-		// used, such as those a browser or http.Transport opens in advance,
-		// for up to 5 seconds, longer than the grace period. They carry no
-		// request, so close them rather than report an error.
-		_ = srv.Close()
-		err = nil
-	}
+	err = serveIssuer(serveCtx, ln, srv)
 	if err == nil && fv.OneShot && ctx.Err() == nil {
 		fmt.Fprintln(o.out, "Authentication cookie issued. Server stopped.") //nolint:errcheck
 	}
@@ -197,6 +194,59 @@ func (o issuerOptions) announce(ctx context.Context, authURL, redirect string, o
 	if o.ready != nil {
 		o.ready(authURL)
 	}
+}
+
+// serveIssuer serves srv on ln, using TLS if srv.TLSConfig is set, until
+// ctx is canceled.
+func serveIssuer(ctx context.Context, ln net.Listener, srv *http.Server) error {
+	var err error
+	if srv.TLSConfig != nil {
+		err = webapp.ServeTLSWithShutdown(ctx, ln, srv, issuerShutdownGrace)
+	} else {
+		err = webapp.ServeWithShutdown(ctx, ln, srv, issuerShutdownGrace)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		// Shutdown waits for connections that have been opened but not yet
+		// used, such as those a browser or http.Transport opens in advance,
+		// for up to 5 seconds, longer than the grace period. They carry no
+		// request, so close them rather than report an error.
+		_ = srv.Close()
+		err = nil
+	}
+	return err
+}
+
+// newIssuerServer returns the issuer's http.Server for h, listening on
+// addr, see localhostOnly. Requests use ctx as their base context.
+func newIssuerServer(ctx context.Context, addr net.Addr, h http.Handler, tlsCfg *tls.Config) (*http.Server, error) {
+	handler, err := localhostOnly(h, addr)
+	if err != nil {
+		return nil, err
+	}
+	return &http.Server{
+		Handler:           handler,
+		TLSConfig:         tlsCfg,
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}, nil
+}
+
+// localhostOnly wraps h so that it only serves requests from loopback
+// clients whose Host header names a loopback host (localhost, 127.0.0.1 or
+// ::1) and the port of addr, and that were not initiated cross-site. The
+// Host check defends against DNS rebinding: listening on a loopback address
+// alone does not stop a malicious web page, whose domain has been re-pointed
+// to 127.0.0.1, from obtaining a cookie for its own origin.
+func localhostOnly(h http.Handler, addr net.Addr) (http.Handler, error) {
+	_, portStr, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return nil, fmt.Errorf("failed to determine the port of %s: %w", addr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid port in %s: %w", addr, err)
+	}
+	return websec.NewLocalhostHandler(h, websec.WithAllowedPorts(port)), nil
 }
 
 // onlyPath returns a handler that serves h at path, with or without a
@@ -233,6 +283,19 @@ func newCheckedCookieSigner(ctx context.Context, cfg IssuerConfig, subject strin
 func newIssueHandler(cs *jwtutil.CookieSigner, subject, redirect string, issued func()) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if isPrefetch(r) {
+			// A browser discards a prefetch that fails and then makes the
+			// real request when the user visits the URL, so refusing it
+			// means that a prefetch neither receives a cookie nor, with
+			// OneShot, shuts the server down.
+			http.Error(w, "prefetch not supported", http.StatusServiceUnavailable)
+			return
+		}
 		if err := cs.Issue(r.Context(), w, subject, nil); err != nil {
 			ctxlog.Error(r.Context(), "failed to issue a JWT cookie", "error", err)
 			http.Error(w, "failed to issue token", http.StatusInternalServerError)
@@ -245,6 +308,18 @@ func newIssueHandler(cs *jwtutil.CookieSigner, subject, redirect string, issued 
 		}
 		issued()
 	})
+}
+
+// isPrefetch reports whether r is a speculative prefetch or prerender
+// request rather than a navigation by the user.
+func isPrefetch(r *http.Request) bool {
+	for _, h := range []string{"Sec-Purpose", "Purpose", "X-Moz", "X-Purpose"} {
+		v := strings.ToLower(r.Header.Get(h))
+		if strings.Contains(v, "prefetch") || strings.Contains(v, "prerender") || strings.Contains(v, "preview") {
+			return true
+		}
+	}
+	return false
 }
 
 func authURLPath(fixed string) (string, error) {
@@ -266,7 +341,12 @@ func issuerTLSConfig(ctx context.Context, cfg webappcmd.ServerTLSConfig, org str
 	if err != nil {
 		return nil, fmt.Errorf("failed to determine the host of %s: %w", addr, err)
 	}
-	opts := []webappcmd.ServerTLSOption{webappcmd.WithServerTLSHosts(host)}
+	opts := []webappcmd.ServerTLSOption{
+		webappcmd.WithServerTLSHosts(host),
+		// The issuer is only ever visited by a browser, and browsers do
+		// not yet support ML-DSA certificates, the default otherwise.
+		webappcmd.WithServerTLSDefaultAlgorithm(webapp.SelfSignedKeyECDSAP256),
+	}
 	if org != "" {
 		opts = append(opts, webappcmd.WithServerTLSOrganization(org))
 	}

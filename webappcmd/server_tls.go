@@ -26,7 +26,7 @@ type ServerTLSFlags struct {
 	TLSPolicy              webapp.TLSPolicy              `subcmd:"tls-policy,strict,'tls policy, one of transitional or strict, strict requires post-quantum or P-384 key exchange'"`
 	SelfSigned             bool                          `subcmd:"tls-self-signed,false,serve HTTPS using a self-signed certificate"`
 	SelfSignedKeychainItem string                        `subcmd:"tls-self-signed-keychain-item,,keychain item name to cache the self-signed certificate in"`
-	SelfSignedAlgorithm    webapp.SelfSignedKeyAlgorithm `subcmd:"tls-self-signed-algorithm,,'key algorithm for self-signed TLS certificates (ecdsa-p256, ecdsa-p384, ed25519, rsa-2048, rsa-4096, mldsa44, mldsa65, mldsa87; defaults to mldsa65)'"`
+	SelfSignedAlgorithm    webapp.SelfSignedKeyAlgorithm `subcmd:"tls-self-signed-algorithm,,'key algorithm for self-signed TLS certificates (ecdsa-p256, ecdsa-p384, ed25519, rsa-2048, rsa-4096, mldsa44, mldsa65, mldsa87); defaults to mldsa65, unless the command sets a different default such as ecdsa-p256 for a server that browsers connect to'"`
 }
 
 // ServerTLSConfig configures the TLS certificate of a server: either from
@@ -39,13 +39,15 @@ type ServerTLSConfig struct {
 	SelfSigned             bool                          `yaml:"self_signed,omitempty" doc:"generate a self-signed certificate in memory on each run (or cache it in self_signed_cache or self_signed_keychain_item if set)"`
 	SelfSignedCache        string                        `yaml:"self_signed_cache,omitempty" doc:"file path to cache the self-signed certificate and private key PEM across runs"`
 	SelfSignedKeychainItem string                        `yaml:"self_signed_keychain_item,omitempty" doc:"keychain item name to cache the self-signed certificate and private key PEM across runs"`
-	SelfSignedAlgorithm    webapp.SelfSignedKeyAlgorithm `yaml:"self_signed_algorithm,omitempty" doc:"key algorithm for self-signed TLS certificates (ecdsa-p256, ecdsa-p384, ed25519, rsa-2048, rsa-4096, mldsa44, mldsa65 (default), mldsa87); independent of tls_policy"`
+	SelfSignedAlgorithm    webapp.SelfSignedKeyAlgorithm `yaml:"self_signed_algorithm,omitempty" doc:"key algorithm for self-signed TLS certificates (ecdsa-p256, ecdsa-p384, ed25519, rsa-2048, rsa-4096, mldsa44, mldsa65, mldsa87); independent of tls_policy; defaults to mldsa65, unless the command sets a different default such as ecdsa-p256 for a server that browsers connect to"`
 }
 
 // Enabled reports whether TLS is configured, via cert_file/key_file or any
-// of the self-signed options.
+// of the self-signed options. It reports true if only one of cert_file and
+// key_file is set, so that such a misconfiguration is reported by Validate
+// or TLSConfig rather than silently disabling TLS.
 func (c ServerTLSConfig) Enabled() bool {
-	return c.selfSigned() || (c.CertFile != "" && c.KeyFile != "")
+	return c.selfSigned() || c.CertFile != "" || c.KeyFile != ""
 }
 
 func (c ServerTLSConfig) selfSigned() bool {
@@ -102,9 +104,10 @@ func (c ServerTLSConfig) Merge(flags ServerTLSFlags) ServerTLSConfig {
 type ServerTLSOption func(*serverTLSOptions)
 
 type serverTLSOptions struct {
-	hosts        []string
-	organization string
-	keychain     file.ReadWriteFileFS
+	hosts            []string
+	organization     string
+	keychain         file.ReadWriteFileFS
+	defaultAlgorithm webapp.SelfSignedKeyAlgorithm
 }
 
 // WithServerTLSHosts sets the host names and IP addresses that a self-signed
@@ -120,6 +123,17 @@ func WithServerTLSHosts(hosts ...string) ServerTLSOption {
 func WithServerTLSOrganization(org string) ServerTLSOption {
 	return func(o *serverTLSOptions) {
 		o.organization = org
+	}
+}
+
+// WithServerTLSDefaultAlgorithm sets the key algorithm of a self-signed
+// certificate when SelfSignedAlgorithm is not configured, in place of
+// webapp.SelfSignedKeyMLDSA65. For example, a server that browsers connect
+// to should use webapp.SelfSignedKeyECDSAP256, since browsers do not yet
+// support ML-DSA certificates.
+func WithServerTLSDefaultAlgorithm(alg webapp.SelfSignedKeyAlgorithm) ServerTLSOption {
+	return func(o *serverTLSOptions) {
+		o.defaultAlgorithm = alg
 	}
 }
 
@@ -188,7 +202,7 @@ func (c ServerTLSConfig) selfSignedTLSConfig(ctx context.Context, o serverTLSOpt
 	}
 	sopts := []webapp.SelfSignedOption{
 		webapp.WithSelfSignedHosts(o.hosts...),
-		webapp.WithSelfSignedKeyAlgorithm(cmp.Or(c.SelfSignedAlgorithm, webapp.SelfSignedKeyMLDSA65)),
+		webapp.WithSelfSignedKeyAlgorithm(cmp.Or(c.SelfSignedAlgorithm, o.defaultAlgorithm, webapp.SelfSignedKeyMLDSA65)),
 		webapp.WithSelfSignedTLSPolicy(c.TLSPolicy),
 	}
 	if o.organization != "" {
