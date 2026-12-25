@@ -16,15 +16,16 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// LoadKeys adds keys to ks from the named files and keychain items. A file
-// may contain either a key store, as a list or map of keys in JSON or YAML,
-// or a single key as written by Create. Keychain items are read from the
-// read-only keychain filesystem in ctx (see
-// keyscmd.ReadOnlyKeychainFSFromContext) and must contain a key store.
+// LoadKeys adds keys to ks from the named files and keychain items. Each
+// file or item may contain either a key store, as a list or map of keys in
+// JSON or YAML, or a single key as written by Create. Keychain items are read
+// from the read-only keychain filesystem in ctx (see
+// keyscmd.ReadOnlyKeychainFSFromContext), so that this package does not
+// depend on any particular keychain implementation.
 func LoadKeys(ctx context.Context, ks *keys.InMemoryKeyStore, files, keychainItems []string) error {
 	lfs := localfs.New()
 	for _, name := range files {
-		if err := loadKeyFile(ctx, ks, lfs, name); err != nil {
+		if err := loadKeys(ctx, ks, lfs, name); err != nil {
 			return fmt.Errorf("failed to load keys from %q: %w", name, err)
 		}
 	}
@@ -36,14 +37,14 @@ func LoadKeys(ctx context.Context, ks *keys.InMemoryKeyStore, files, keychainIte
 		return fmt.Errorf("no keychain is available to read keychain items %v from", keychainItems)
 	}
 	for _, item := range keychainItems {
-		if err := ks.ReadYAML(ctx, kfs, item); err != nil {
+		if err := loadKeys(ctx, ks, kfs, item); err != nil {
 			return fmt.Errorf("failed to load keys from keychain item %q: %w", item, err)
 		}
 	}
 	return nil
 }
 
-func loadKeyFile(ctx context.Context, ks *keys.InMemoryKeyStore, fs file.ReadFileFS, name string) error {
+func loadKeys(ctx context.Context, ks *keys.InMemoryKeyStore, fs file.ReadFileFS, name string) error {
 	data, err := fs.ReadFileCtx(ctx, name)
 	if err != nil {
 		return err

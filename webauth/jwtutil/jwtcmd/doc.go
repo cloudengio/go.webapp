@@ -8,8 +8,13 @@
 // signing and verification keys, creation of key pairs (jwt create) and a
 // temporary server that issues a cookie to a browser (jwt issuer).
 //
+// jwt create does not access a keychain: it writes the new key to a file or
+// to stdout, so that it can be piped into a keychain tool, for example:
+//
+//	<cmd> jwt create --key-user=me --key-id=signer - | cloudeng-keychain write <item> -
+//
 // Keys are held in the cloudeng.io/cmdutil/keys key store carried by the
-// context. Keychain access is through the keychain filesystems stored in the
+// context. Reading keys from a keychain is through the keychain filesystems stored in the
 // context by cloudeng.io/cmdutil/keys/keyscmd (for example by
 // cloudeng.io/macos/cmdutil.WithKeychainFS), so that this package does not
 // depend on any particular keychain implementation.
