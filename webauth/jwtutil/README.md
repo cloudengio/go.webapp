@@ -386,6 +386,13 @@ spec, obtained as per SignerForKey.
 
 
 ```go
+func (c JWTCookieSignerConfig) NewCookieSignerFor(signer Signer) (*CookieSigner, error)
+```
+NewCookieSignerFor returns a CookieSigner that signs with signer, for keys
+that are not in a key store, such as those held in a KMS.
+
+
+```go
 func (c JWTCookieSignerConfig) Validate() error
 ```
 

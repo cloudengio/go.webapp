@@ -206,12 +206,13 @@ type issuerRun struct {
 	out  bytes.Buffer
 }
 
-func startIssuer(ctx context.Context, cfg jwtcmd.IssuerConfig, fv jwtcmd.IssuerFlags) *issuerRun {
+func startIssuer(ctx context.Context, cfg jwtcmd.IssuerConfig, fv jwtcmd.IssuerFlags, opts ...jwtcmd.IssuerOption) *issuerRun {
 	r := &issuerRun{url: make(chan string, 1), done: make(chan error, 1)}
+	opts = append([]jwtcmd.IssuerOption{
+		jwtcmd.WithIssuerOutput(&r.out),
+		jwtcmd.WithReady(func(u string) { r.url <- u })}, opts...)
 	go func() {
-		r.done <- jwtcmd.RunIssuer(ctx, cfg, fv,
-			jwtcmd.WithIssuerOutput(&r.out),
-			jwtcmd.WithReady(func(u string) { r.url <- u }))
+		r.done <- jwtcmd.RunIssuer(ctx, cfg, fv, opts...)
 	}()
 	return r
 }
@@ -296,6 +297,36 @@ func testRunIssuer(t *testing.T, alg jwtcmd.Algorithm) {
 		t.Errorf("unexpected output: %s", run.out.String())
 	}
 	checkIssuedCookie(ctx, t, resp, vc)
+}
+
+// TestRunIssuerWithSigner checks that a signer supplied by WithSigner is
+// used in place of jwt_signing_key, which need not then be set, and that
+// the issuer does not need a key store in its context.
+func TestRunIssuerWithSigner(t *testing.T) {
+	keyCtx, spec := loadTestKey(t, jwtcmd.Ed25519)
+	signer, err := jwtutil.SignerForKey(keyCtx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ic, vc := testConfigs(spec, jwtcmd.Ed25519)
+	// Without a signing key there is no key user to take the subject from.
+	ic.SigningKey = keys.KeySpec{}
+
+	if err := jwtcmd.RunIssuer(t.Context(), ic, jwtcmd.IssuerFlags{}); err == nil || !strings.Contains(err.Error(), "jwt_signing_key") {
+		t.Errorf("no signing key or signer: got %v", err)
+	}
+
+	run := startIssuer(t.Context(), ic, jwtcmd.IssuerFlags{OneShot: true},
+		jwtcmd.WithSigner(signer), jwtcmd.WithDefaultSubject(spec.User))
+	authURL := run.wait(t)
+	resp := get(t, noRedirectClient(false), authURL)
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("got %v", resp.Status)
+	}
+	if err := <-run.done; err != nil {
+		t.Fatalf("RunIssuer: %v", err)
+	}
+	checkIssuedCookie(keyCtx, t, resp, vc)
 }
 
 func checkIssuedCookie(ctx context.Context, t *testing.T, resp *http.Response, vc jwtcmd.VerifierConfig) {
