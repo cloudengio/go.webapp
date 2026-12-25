@@ -130,6 +130,7 @@ func createToStdout(t *testing.T, fv jwtcmd.CreateFlags, opts ...jwtcmd.CreateOp
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = r.Close() }()
 	stdout := os.Stdout
 	os.Stdout = w
 	defer func() { os.Stdout = stdout }()
@@ -145,6 +146,7 @@ func createToStdout(t *testing.T, fv jwtcmd.CreateFlags, opts ...jwtcmd.CreateOp
 
 func TestCreateStdoutAndLoadKeys(t *testing.T) {
 	dir := t.TempDir()
+	t.Chdir(dir)
 	quiet := jwtcmd.WithCreateOutput(&bytes.Buffer{})
 	fv := jwtcmd.CreateFlags{KeyUser: "bob", KeyID: "k2", Algorithm: jwtcmd.Ed25519}
 	data, err := createToStdout(t, fv, quiet)
