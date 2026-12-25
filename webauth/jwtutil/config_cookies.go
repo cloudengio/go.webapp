@@ -116,13 +116,25 @@ func (c JWTCookieSignerConfig) NewCookieSigner(ctx context.Context, spec keys.Ke
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	c.ScopeAndDuration = c.SetDefaults("", "/", 0)
-	if c.Duration == 0 {
-		c.Duration = c.JWTCookieConfig.Duration
-	}
 	signer, err := SignerForKey(ctx, spec)
 	if err != nil {
 		return nil, err
+	}
+	return c.NewCookieSignerFor(signer)
+}
+
+// NewCookieSignerFor returns a CookieSigner that signs with signer, for
+// keys that are not in a key store, such as those held in a KMS.
+func (c JWTCookieSignerConfig) NewCookieSignerFor(signer Signer) (*CookieSigner, error) {
+	if signer == nil {
+		return nil, fmt.Errorf("a signer is required")
+	}
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	c.ScopeAndDuration = c.SetDefaults("", "/", 0)
+	if c.Duration == 0 {
+		c.Duration = c.JWTCookieConfig.Duration
 	}
 	if err := CheckCookieSigner(signer); err != nil {
 		return nil, err

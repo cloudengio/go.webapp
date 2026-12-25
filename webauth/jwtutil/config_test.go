@@ -403,6 +403,9 @@ func TestConfigMissingKeys(t *testing.T) {
 	if _, err := csc.NewCookieSigner(context.Background(), testKeySpec); !errors.Is(err, jwtutil.ErrNoKeyStore) {
 		t.Errorf("NewCookieSigner: got %v, want ErrNoKeyStore", err)
 	}
+	if _, err := csc.NewCookieSignerFor(nil); err == nil {
+		t.Errorf("NewCookieSignerFor: expected an error for a nil signer")
+	}
 
 	// A key store that does not contain the configured key.
 	ctx := keys.ContextWithKeyStore(context.Background(), keys.NewInMemoryKeyStore())

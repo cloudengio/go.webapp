@@ -48,6 +48,7 @@ type issuerOptions struct {
 	out          io.Writer
 	openLink     func(string) error
 	ready        func(string)
+	signer       jwtutil.Signer
 }
 
 // WithDefaultSubject sets the subject of issued JWTs when neither the
@@ -98,10 +99,20 @@ func WithReady(fn func(url string)) IssuerOption {
 	}
 }
 
+// WithSigner sets the signer used to sign the JWTs, in place of
+// cfg.SigningKey, which then need not be set. It allows for keys that are
+// not in the key store in the context, such as those held in a KMS.
+func WithSigner(signer jwtutil.Signer) IssuerOption {
+	return func(o *issuerOptions) {
+		o.signer = signer
+	}
+}
+
 // RunIssuer runs a temporary server, on the loopback address fv.Address,
 // that sets a JWT cookie as configured by cfg in any browser that visits its
 // authentication URL, a random path under /auth/ unless fv.FixedURLPath is
-// set. The JWT is signed with cfg.SigningKey from the key store in ctx.
+// set. The JWT is signed with cfg.SigningKey from the key store in ctx, or
+// with the signer supplied by WithSigner.
 // Only requests from loopback clients, with a Host header that names a
 // loopback host and the server's port, and that were not initiated
 // cross-site are served (see websec.NewLocalhostHandler); in particular
@@ -129,11 +140,11 @@ func RunIssuer(ctx context.Context, cfg IssuerConfig, fv IssuerFlags, opts ...Is
 	if err := websec.ValidateLoopbackListen(addr); err != nil {
 		return err
 	}
-	if err := cfg.Validate(); err != nil {
+	if err := cfg.validate(o.signer == nil); err != nil {
 		return fmt.Errorf("invalid jwt issuer configuration: %w", err)
 	}
 	subject := cmp.Or(cfg.Subject, cfg.SigningKey.User, o.subject)
-	cs, err := newCheckedCookieSigner(ctx, cfg, subject)
+	cs, err := newCheckedCookieSigner(ctx, cfg, o.signer, subject)
 	if err != nil {
 		return err
 	}
@@ -261,12 +272,22 @@ func onlyPath(path string, h http.Handler) http.Handler {
 	})
 }
 
-// newCheckedCookieSigner returns the cookie signer for cfg after creating a
-// cookie for subject to check that its size is acceptable to browsers.
-func newCheckedCookieSigner(ctx context.Context, cfg IssuerConfig, subject string) (*jwtutil.CookieSigner, error) {
-	cs, err := cfg.NewCookieSigner(ctx, cfg.SigningKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create a JWT cookie signer for key %v: %w", cfg.SigningKey, err)
+// newCheckedCookieSigner returns the cookie signer for cfg, using signer if
+// it is not nil and cfg.SigningKey otherwise, after creating a cookie for
+// subject to check that its size is acceptable to browsers.
+func newCheckedCookieSigner(ctx context.Context, cfg IssuerConfig, signer jwtutil.Signer, subject string) (*jwtutil.CookieSigner, error) {
+	var cs *jwtutil.CookieSigner
+	var err error
+	if signer != nil {
+		cs, err = cfg.NewCookieSignerFor(signer)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create a JWT cookie signer: %w", err)
+		}
+	} else {
+		cs, err = cfg.NewCookieSigner(ctx, cfg.SigningKey)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create a JWT cookie signer for key %v: %w", cfg.SigningKey, err)
+		}
 	}
 	token, err := cs.NewToken(subject, nil)
 	if err != nil {

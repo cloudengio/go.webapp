@@ -27,10 +27,16 @@ type IssuerConfig struct {
 // Validate returns an error if the configuration is incomplete or
 // inconsistent.
 func (c IssuerConfig) Validate() error {
+	return c.validate(true)
+}
+
+// validate is Validate, except that jwt_signing_key is only required if
+// requireKey is set, ie. if no signer is supplied by WithSigner.
+func (c IssuerConfig) validate(requireKey bool) error {
 	if err := c.Algorithm.Validate(); err != nil {
 		return fmt.Errorf("jwt_algorithm: %w", err)
 	}
-	if c.SigningKey.ID == "" {
+	if requireKey && c.SigningKey.ID == "" {
 		return fmt.Errorf("jwt_signing_key: a key id is required")
 	}
 	if err := c.JWTCookieSignerConfig.Validate(); err != nil {

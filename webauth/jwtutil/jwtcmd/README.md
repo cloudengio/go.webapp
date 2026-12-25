@@ -61,13 +61,14 @@ ResolveKeys returns the keys named by specs from the key store in ctx.
 func RunIssuer(ctx context.Context, cfg IssuerConfig, fv IssuerFlags, opts ...IssuerOption) error
 ```
 RunIssuer runs a temporary server, on the loopback address fv.Address,
-that sets a JWT cookie as configured by cfg in any browser that visits
-its authentication URL, a random path under /auth/ unless fv.FixedURLPath
-is set. The JWT is signed with cfg.SigningKey from the key store in ctx.
+that sets a JWT cookie as configured by cfg in any browser that
+visits its authentication URL, a random path under /auth/ unless
+fv.FixedURLPath is set. The JWT is signed with cfg.SigningKey from
+the key store in ctx, or with the signer supplied by WithSigner.
 Only requests from loopback clients, with a Host header that names
 a loopback host and the server's port, and that were not initiated
-cross-site are served (see websec.NewLocalhostHandler); in particular this
-defends against DNS rebinding. The server uses TLS when cfg.TLSCerts,
+cross-site are served (see websec.NewLocalhostHandler); in particular
+this defends against DNS rebinding. The server uses TLS when cfg.TLSCerts,
 merged with fv's TLS flags, enables it; a self-signed certificate cached
 in a keychain item uses the read/write keychain filesystem in ctx (see
 keyscmd.ReadWriteKeychainFSFromContext). Unless configured otherwise,
@@ -291,6 +292,14 @@ func WithReady(fn func(url string)) IssuerOption
 ```
 WithReady sets a function that is called with the authentication URL once
 the server is listening.
+
+
+```go
+func WithSigner(signer jwtutil.Signer) IssuerOption
+```
+WithSigner sets the signer used to sign the JWTs, in place of
+cfg.SigningKey, which then need not be set. It allows for keys that are not
+in the key store in the context, such as those held in a KMS.
 
 
 ```go
