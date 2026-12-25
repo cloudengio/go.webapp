@@ -10,9 +10,14 @@ configuration of the cookie issuer and verifier, loading of the signing and
 verification keys, creation of key pairs (jwt create) and a temporary server
 that issues a cookie to a browser (jwt issuer).
 
+jwt create does not access a keychain: it writes the new key to a file or to
+stdout, so that it can be piped into a keychain tool, for example:
+
+    <cmd> jwt create --key-user=me --key-id=signer - | cloudeng-keychain write <item> -
+
 Keys are held in the cloudeng.io/cmdutil/keys key store carried by the
-context. Keychain access is through the keychain filesystems stored
-in the context by cloudeng.io/cmdutil/keys/keyscmd (for example by
+context. Reading keys from a keychain is through the keychain filesystems
+stored in the context by cloudeng.io/cmdutil/keys/keyscmd (for example by
 cloudeng.io/macos/cmdutil.WithKeychainFS), so that this package does not
 depend on any particular keychain implementation.
 
@@ -31,24 +36,27 @@ cloudeng.io/webapp/websec.WithJWTCookie:
 ```go
 func Create(ctx context.Context, fv CreateFlags, keyFile string, opts ...CreateOption) error
 ```
-Create generates a new JWT signing key pair. The private key is written
-to keyFile, a .json file (or stdout for "-", with the key bytes redacted
-unless stdout is piped), and/or added to the keychain item named by
---keychain-item in the read/write keychain filesystem in ctx (see
-keyscmd.ReadWriteKeychainFSFromContext); at least one is required.
-The public key is written to --public-key or, when a key file is given,
-to <key-file>.pub.json (<user>-<id>.pub.json when the key file is stdout).
-Existing files and keychain entries are only replaced with --update.
+Create generates a new JWT signing key pair and writes the private key,
+as a JSON encoded keys.Info, to keyFile, which must be a .json file or "-"
+for stdout. Stdout must be piped, so that the key can be passed directly to
+a keychain or secrets manager, for example:
+
+    jwt create --key-user=me --key-id=signer - | cloudeng-keychain write <item> -
+
+Create does not access any keychain itself. The public key is written
+to --public-key or, when keyFile is not stdout, to <key-file>.pub.json.
+Existing files are only replaced with --update.
 
 ### Func LoadKeys
 ```go
 func LoadKeys(ctx context.Context, ks *keys.InMemoryKeyStore, files, keychainItems []string) error
 ```
-LoadKeys adds keys to ks from the named files and keychain items. A file may
-contain either a key store, as a list or map of keys in JSON or YAML, or a
-single key as written by Create. Keychain items are read from the read-only
-keychain filesystem in ctx (see keyscmd.ReadOnlyKeychainFSFromContext) and
-must contain a key store.
+LoadKeys adds keys to ks from the named files and keychain items.
+Each file or item may contain either a key store, as a list or map of
+keys in JSON or YAML, or a single key as written by Create. Keychain
+items are read from the read-only keychain filesystem in ctx (see
+keyscmd.ReadOnlyKeychainFSFromContext), so that this package does not depend
+on any particular keychain implementation.
 
 ### Func ResolveKeys
 ```go
@@ -170,12 +178,11 @@ Validate returns an error if a is not a supported algorithm.
 ### Type CreateFlags
 ```go
 type CreateFlags struct {
-	KeyID        string    `subcmd:"key-id,,key ID for the signing key pair"`
-	KeyUser      string    `subcmd:"key-user,,user associated with the key pair"`
-	Algorithm    Algorithm `subcmd:"algorithm,mldsa44,'signing algorithm for the key pair: mldsa44 or ed25519'"`
-	KeychainItem string    `subcmd:"keychain-item,,keychain item to add the private key to"`
-	PublicKey    string    `subcmd:"public-key,,'file to write the public key to, defaults to <key-file>.pub.json when a key file is given'"`
-	Update       bool      `subcmd:"update,false,overwrite an existing key file or keychain entry"`
+	KeyID     string    `subcmd:"key-id,,key ID for the signing key pair"`
+	KeyUser   string    `subcmd:"key-user,,user associated with the key pair"`
+	Algorithm Algorithm `subcmd:"algorithm,mldsa44,'signing algorithm for the key pair: mldsa44 or ed25519'"`
+	PublicKey string    `subcmd:"public-key,,'file to write the public key to, defaults to <key-file>.pub.json when the key file is not stdout'"`
+	Update    bool      `subcmd:"update,false,overwrite existing key files"`
 }
 ```
 CreateFlags are the flags of the jwt create command.

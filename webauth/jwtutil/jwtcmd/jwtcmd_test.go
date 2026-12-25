@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -95,10 +96,10 @@ func TestCreate(t *testing.T) {
 	}{
 		{jwtcmd.CreateFlags{KeyUser: "a"}, filepath.Join(dir, "x.json"), "key id is required"},
 		{jwtcmd.CreateFlags{KeyID: "a"}, filepath.Join(dir, "x.json"), "key user is required"},
-		{jwtcmd.CreateFlags{KeyUser: "a", KeyID: "b"}, "", "a key file or --keychain-item is required"},
+		{jwtcmd.CreateFlags{KeyUser: "a", KeyID: "b"}, "", "a key file, or - for stdout, is required"},
 		{jwtcmd.CreateFlags{KeyUser: "a", KeyID: "b"}, filepath.Join(dir, "x.yaml"), "expected a .json file"},
 		{jwtcmd.CreateFlags{KeyUser: "a", KeyID: "b", Algorithm: "mldsa65"}, filepath.Join(dir, "y.json"), "unsupported signing algorithm"},
-		{jwtcmd.CreateFlags{KeyUser: "a", KeyID: "b", KeychainItem: "item"}, "", "no keychain is available"},
+		{jwtcmd.CreateFlags{KeyUser: "a", KeyID: "b", PublicKey: "-"}, filepath.Join(dir, "z.json"), "--public-key must name a file"},
 	} {
 		if err := jwtcmd.Create(ctx, tc.fv, tc.file, quiet); err == nil || !strings.Contains(err.Error(), tc.err) {
 			t.Errorf("%+v %q: got %v, want an error containing %q", tc.fv, tc.file, err, tc.err)
@@ -120,45 +121,73 @@ func TestCreate(t *testing.T) {
 	}
 }
 
-func TestCreateKeychainAndLoadKeys(t *testing.T) {
+// createToStdout runs Create with its key file set to "-" and stdout
+// replaced by a pipe, as in "jwt create - | cloudeng-keychain write item -",
+// and returns what was written to stdout.
+func createToStdout(t *testing.T, fv jwtcmd.CreateFlags, opts ...jwtcmd.CreateOption) ([]byte, error) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+	stdout := os.Stdout
+	os.Stdout = w
+	defer func() { os.Stdout = stdout }()
+	done := make(chan []byte)
+	go func() {
+		data, _ := io.ReadAll(r)
+		done <- data
+	}()
+	cerr := jwtcmd.Create(t.Context(), fv, "-", opts...)
+	w.Close()
+	return <-done, cerr
+}
+
+func TestCreateStdoutAndLoadKeys(t *testing.T) {
 	dir := t.TempDir()
-	// A local filesystem stands in for the keychain: items are file names.
+	t.Chdir(dir)
+	quiet := jwtcmd.WithCreateOutput(&bytes.Buffer{})
+	fv := jwtcmd.CreateFlags{KeyUser: "bob", KeyID: "k2", Algorithm: jwtcmd.Ed25519}
+	data, err := createToStdout(t, fv, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No public key file is written by default when writing to stdout.
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Errorf("unexpected files: %v", entries)
+	}
+	// A local filesystem stands in for the keychain: items are file names
+	// and the item holds the bytes piped to it.
 	kfs := localfs.New()
 	ctx := keyscmd.ContextWithKeychainFS(t.Context(), kfs, kfs)
 	item := filepath.Join(dir, "keychain-item")
+	if err := os.WriteFile(item, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// An item holding a key store is also supported.
+	storeItem := filepath.Join(dir, "keychain-store")
+	kw := keyscmd.NewKeyWriter(kfs)
+	if err := kw.SetKeys(ctx, storeItem, false, keys.NewInfo("dave", "k4", []byte("secret"))); err != nil {
+		t.Fatal(err)
+	}
 	pub := filepath.Join(dir, "pub.json")
-	quiet := jwtcmd.WithCreateOutput(&bytes.Buffer{})
-	fv := jwtcmd.CreateFlags{KeyUser: "bob", KeyID: "k2", KeychainItem: item, PublicKey: pub, Algorithm: jwtcmd.Ed25519}
-	if err := jwtcmd.Create(ctx, fv, "", quiet); err != nil {
+	fv.KeyID, fv.PublicKey = "k5", pub
+	if _, err := createToStdout(t, fv, quiet); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(pub); err != nil {
 		t.Errorf("public key not written: %v", err)
 	}
-	fv.PublicKey = ""
-	if err := jwtcmd.Create(ctx, fv, "", quiet); !errors.Is(err, keyscmd.ErrUpdateNotAllowed) {
-		t.Errorf("expected ErrUpdateNotAllowed, got %v", err)
-	}
-	// A key file written before the keychain entry is rejected is removed,
-	// along with its public key, so that Create can be retried.
-	bobFile := filepath.Join(dir, "bob.json")
-	if err := jwtcmd.Create(ctx, fv, bobFile, quiet); !errors.Is(err, keyscmd.ErrUpdateNotAllowed) {
-		t.Errorf("expected ErrUpdateNotAllowed, got %v", err)
-	}
-	for _, f := range []string{bobFile, filepath.Join(dir, "bob.pub.json")} {
-		if _, err := os.Stat(f); !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("%v: expected the file to not exist: %v", f, err)
-		}
-	}
 	fileKey := createKey(t, dir, jwtcmd.CreateFlags{KeyUser: "carol", KeyID: "k3"})
 
 	ks := keys.NewInMemoryKeyStore()
-	if err := jwtcmd.LoadKeys(ctx, ks, []string{fileKey}, []string{item}); err != nil {
+	if err := jwtcmd.LoadKeys(ctx, ks, []string{fileKey}, []string{item, storeItem}); err != nil {
 		t.Fatal(err)
 	}
 	ctx = keys.ContextWithKeyStore(ctx, ks)
-	infos, err := jwtcmd.ResolveKeys(ctx, keys.KeySpec{User: "bob", ID: "k2"}, keys.KeySpec{ID: "k3"})
-	if err != nil || len(infos) != 2 {
+	infos, err := jwtcmd.ResolveKeys(ctx, keys.KeySpec{User: "bob", ID: "k2"}, keys.KeySpec{ID: "k3"}, keys.KeySpec{ID: "k4"})
+	if err != nil || len(infos) != 3 {
 		t.Fatalf("ResolveKeys: %v, %v", infos, err)
 	}
 	if _, err := jwtcmd.ResolveKeys(ctx, keys.KeySpec{ID: "missing"}); !errors.Is(err, jwtutil.ErrKeyNotFound) {

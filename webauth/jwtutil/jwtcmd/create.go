@@ -24,12 +24,11 @@ import (
 
 // CreateFlags are the flags of the jwt create command.
 type CreateFlags struct {
-	KeyID        string    `subcmd:"key-id,,key ID for the signing key pair"`
-	KeyUser      string    `subcmd:"key-user,,user associated with the key pair"`
-	Algorithm    Algorithm `subcmd:"algorithm,mldsa44,'signing algorithm for the key pair: mldsa44 or ed25519'"`
-	KeychainItem string    `subcmd:"keychain-item,,keychain item to add the private key to"`
-	PublicKey    string    `subcmd:"public-key,,'file to write the public key to, defaults to <key-file>.pub.json when a key file is given'"`
-	Update       bool      `subcmd:"update,false,overwrite an existing key file or keychain entry"`
+	KeyID     string    `subcmd:"key-id,,key ID for the signing key pair"`
+	KeyUser   string    `subcmd:"key-user,,user associated with the key pair"`
+	Algorithm Algorithm `subcmd:"algorithm,mldsa44,'signing algorithm for the key pair: mldsa44 or ed25519'"`
+	PublicKey string    `subcmd:"public-key,,'file to write the public key to, defaults to <key-file>.pub.json when the key file is not stdout'"`
+	Update    bool      `subcmd:"update,false,overwrite existing key files"`
 }
 
 // CreateOption configures Create.
@@ -63,14 +62,16 @@ func WithCreateOutput(w io.Writer) CreateOption {
 	}
 }
 
-// Create generates a new JWT signing key pair. The private key is written to
-// keyFile, a .json file (or stdout for "-", with the key bytes redacted
-// unless stdout is piped), and/or added to the keychain item named by
-// --keychain-item in the read/write keychain filesystem in ctx (see
-// keyscmd.ReadWriteKeychainFSFromContext); at least one is required. The
-// public key is written to --public-key or, when a key file is given, to
-// <key-file>.pub.json (<user>-<id>.pub.json when the key file is stdout).
-// Existing files and keychain entries are only replaced with --update.
+// Create generates a new JWT signing key pair and writes the private key, as
+// a JSON encoded keys.Info, to keyFile, which must be a .json file or "-" for
+// stdout. Stdout must be piped, so that the key can be passed directly to a
+// keychain or secrets manager, for example:
+//
+//	jwt create --key-user=me --key-id=signer - | cloudeng-keychain write <item> -
+//
+// Create does not access any keychain itself. The public key is written to
+// --public-key or, when keyFile is not stdout, to <key-file>.pub.json.
+// Existing files are only replaced with --update.
 func Create(ctx context.Context, fv CreateFlags, keyFile string, opts ...CreateOption) error {
 	var o createOptions
 	for _, opt := range opts {
@@ -85,27 +86,15 @@ func Create(ctx context.Context, fv CreateFlags, keyFile string, opts ...CreateO
 	if err != nil {
 		return err
 	}
-	if keyFile != "" {
-		if err := keyscmd.SafeWriteKeyInfoJSON(ctx, info, keyFile, 0600); err != nil {
-			return fmt.Errorf("failed to write the private key to %q: %w", keyFile, err)
-		}
-	}
-	if fv.KeychainItem != "" {
-		if err := addToKeychain(ctx, fv.KeychainItem, fv.Update, info); err != nil {
-			// Remove a key file that was created above, so that Create can
-			// be retried without --update.
-			if !fv.Update && keyFile != "" && !keyscmd.IsStdoutStdin(keyFile) {
-				_ = localfs.New().Delete(ctx, keyFile)
-			}
-			return err
-		}
+	if err := keyscmd.SafeWriteKeyInfoJSON(ctx, info, keyFile, 0600); err != nil {
+		return fmt.Errorf("failed to write the private key to %q: %w", keyFile, err)
 	}
 	if pubFile != "" {
 		if err := writePublicKey(ctx, info, pubFile); err != nil {
 			return err
 		}
 	}
-	report(o.out, keyFile, fv.KeychainItem, pubFile, alg, info)
+	report(o.out, keyFile, pubFile, alg, info)
 	return nil
 }
 
@@ -118,15 +107,10 @@ func checkCreate(ctx context.Context, fv CreateFlags, keyFile, user, id string) 
 	if user == "" {
 		return "", "", fmt.Errorf("a key user is required, see --key-user")
 	}
-	if keyFile == "" && fv.KeychainItem == "" {
-		return "", "", fmt.Errorf("a key file or --keychain-item is required")
+	if keyFile == "" {
+		return "", "", fmt.Errorf("a key file, or - for stdout, is required")
 	}
-	if fv.KeychainItem != "" {
-		if _, ok := keyscmd.ReadWriteKeychainFSFromContext(ctx); !ok {
-			return "", "", fmt.Errorf("no keychain is available to add the key to keychain item %q", fv.KeychainItem)
-		}
-	}
-	pubFile, err := publicKeyFile(keyFile, fv.PublicKey, user, id)
+	pubFile, err := publicKeyFile(keyFile, fv.PublicKey)
 	if err != nil {
 		return "", "", err
 	}
@@ -140,17 +124,15 @@ func checkCreate(ctx context.Context, fv CreateFlags, keyFile, user, id string) 
 	return pubFile, alg, err
 }
 
-func publicKeyFile(keyFile, publicKey, user, id string) (string, error) {
+func publicKeyFile(keyFile, publicKey string) (string, error) {
 	switch {
 	case publicKey != "":
 		if keyscmd.IsStdoutStdin(publicKey) {
 			return "", fmt.Errorf("--public-key must name a file")
 		}
 		return publicKey, nil
-	case keyFile == "":
-		return "", nil
 	case keyscmd.IsStdoutStdin(keyFile):
-		return user + "-" + id + ".pub.json", nil
+		return "", nil
 	default:
 		return strings.TrimSuffix(keyFile, ".json") + ".pub.json", nil
 	}
@@ -186,18 +168,6 @@ func checkDst(ctx context.Context, dst string, update bool) error {
 	}
 }
 
-func addToKeychain(ctx context.Context, item string, update bool, info keys.Info) error {
-	kfs, ok := keyscmd.ReadWriteKeychainFSFromContext(ctx)
-	if !ok {
-		return fmt.Errorf("no keychain is available to add the key to keychain item %q", item)
-	}
-	kw := keyscmd.NewKeyWriter(kfs)
-	if err := kw.SetKeys(ctx, item, update, info); err != nil {
-		return fmt.Errorf("failed to add the key to keychain item %q: %w", item, err)
-	}
-	return nil
-}
-
 func writePublicKey(ctx context.Context, info keys.Info, dst string) error {
 	out, err := json.Marshal(jwtutil.CloneKeyInfoForPublicKey(info))
 	if err != nil {
@@ -209,23 +179,19 @@ func writePublicKey(ctx context.Context, info keys.Info, dst string) error {
 	return nil
 }
 
-func report(out io.Writer, keyFile, item, pubFile string, alg Algorithm, info keys.Info) {
+func report(out io.Writer, keyFile, pubFile string, alg Algorithm, info keys.Info) {
+	toStdout := keyscmd.IsStdoutStdin(keyFile)
 	if out == nil {
 		out = os.Stdout
-		if keyscmd.IsStdoutStdin(keyFile) && keyFile != "" {
+		if toStdout {
 			out = os.Stderr
 		}
 	}
+	if toStdout {
+		keyFile = "stdout"
+	}
 	fmt.Fprintf(out, "Created %s JWT signing key pair:\n", alg.DisplayName()) //nolint:errcheck
-	if keyFile != "" {
-		if keyscmd.IsStdoutStdin(keyFile) {
-			keyFile = "stdout"
-		}
-		fmt.Fprintf(out, "              file: %s\n", keyFile) //nolint:errcheck
-	}
-	if item != "" {
-		fmt.Fprintf(out, "     keychain item: %s\n", item) //nolint:errcheck
-	}
+	fmt.Fprintf(out, "              file: %s\n", keyFile)                     //nolint:errcheck
 	if pubFile != "" {
 		fmt.Fprintf(out, "   public key file: %s\n", pubFile) //nolint:errcheck
 	}
